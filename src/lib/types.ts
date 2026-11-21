@@ -29,6 +29,7 @@ export interface GraphFile {
   edges: Edge[];
   fileType?: 'graph' | 'code';
   compiledCode?: string;
+  isGenerated?: boolean;
 }
 
 export interface ArchIDEProject {

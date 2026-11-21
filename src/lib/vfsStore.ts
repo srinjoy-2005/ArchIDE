@@ -102,13 +102,22 @@ export const useVFSStore = create<VFSState>((set, get) => ({
   openTabIds: ['main'],
   activeFileId: 'main',
   entryFileId: 'main',
-  isSaving: false,
+  isSaving: typeof window !== 'undefined' && sessionStorage.getItem('archide_session_disk_sync') === 'true',
   // Stable UIDs that persist even if the user renames graphs/ or python/
   graphsFolderId: 'fol_graphs',
   pythonFolderId: 'fol_python',
 
   setEntryFileId: (id) => set({ entryFileId: id }),
-  setIsSaving: (val) => set({ isSaving: val }),
+  setIsSaving: (val) => {
+    if (typeof window !== 'undefined') {
+      if (val) {
+        sessionStorage.setItem('archide_session_disk_sync', 'true');
+      } else {
+        sessionStorage.removeItem('archide_session_disk_sync');
+      }
+    }
+    set({ isSaving: val });
+  },
 
   handleCompiledFiles: (compiledData) => {
     set((state) => {
@@ -137,7 +146,7 @@ export const useVFSStore = create<VFSState>((set, get) => ({
           (f) => f.parentId === pyParentId && f.name === pyFileName
         );
         if (existingIdx >= 0) {
-          newFiles[existingIdx] = { ...newFiles[existingIdx], compiledCode: code as string };
+          newFiles[existingIdx] = { ...newFiles[existingIdx], compiledCode: code as string, isGenerated: true };
         } else {
           newFiles.push({
             id: generateId(),
@@ -146,12 +155,13 @@ export const useVFSStore = create<VFSState>((set, get) => ({
             nodes: [],
             edges: [],
             fileType: 'code',
-            compiledCode: code as string
+            compiledCode: code as string,
+            isGenerated: true
           });
         }
       }
       
-      // Cleanup stale files that are inside the python folder but weren't in this compile pass
+      // Cleanup stale compiler-generated files inside the python folder (never prune user-created files)
       const isInsideFolderTree = (fileParentId: string | null, targetRootId: string): boolean => {
         let current = fileParentId;
         while (current) {
@@ -164,6 +174,7 @@ export const useVFSStore = create<VFSState>((set, get) => ({
 
       const finalFiles = newFiles.filter(f => {
         if (!isInsideFolderTree(f.parentId ?? null, pyFolderId)) return true;
+        if (!f.isGenerated) return true;
         return validCompiledFilePaths.has(`${f.parentId}/${f.name}`);
       });
 

@@ -7,6 +7,8 @@ interface EditorState {
   setGeneratedCode: (code: string) => void;
   shapeErrorNodeId: string | null;
   setShapeErrorNodeId: (id: string | null) => void;
+  nodeErrors: Record<string, string>;
+  setNodeErrors: (errors: Record<string, string>) => void;
   nodeShapes: Record<string, any>;
   setNodeShapes: (shapes: Record<string, any>) => void;
   docMenuInfo: { visible: boolean; x: number; y: number; blockId: string; intro: string; details: string; name: string; isLoading?: boolean } | null;
@@ -57,7 +59,12 @@ class Model(nn.Module):
         return x`,
   setGeneratedCode: (code) => set({ generatedCode: code }),
   shapeErrorNodeId: null,
-  setShapeErrorNodeId: (id) => set({ shapeErrorNodeId: id }),
+  setShapeErrorNodeId: (id) => set((state) => ({
+    shapeErrorNodeId: id,
+    nodeErrors: id === null ? {} : state.nodeErrors,
+  })),
+  nodeErrors: {},
+  setNodeErrors: (errors) => set({ nodeErrors: errors }),
   nodeShapes: {},
   setNodeShapes: (shapes) => set({ nodeShapes: shapes }),
   docMenuInfo: null,

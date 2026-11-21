@@ -15,9 +15,10 @@
 import React from 'react';
 import { useReactFlow, useNodes, useEdges } from '@xyflow/react';
 import type { Node, Edge } from '@xyflow/react';
-import { Brain, ChevronRight, X, ArrowRightLeft, ArrowUpDown } from 'lucide-react';
+import { Brain, ChevronRight, X, ArrowRightLeft, ArrowUpDown, AlertTriangle } from 'lucide-react';
 import { PARAM_TYPE_HANDLERS, type ParamTypeName } from '../lib/paramTypes';
 import { useVFSStore } from '../lib/vfsStore';
+import { useEditorStore } from '../lib/editorStore';
 import { ExpressionInput } from './ExpressionInput';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -401,6 +402,10 @@ export function PropertiesPanel() {
   };
 
   // Fallback: show dashboard when nothing is selected
+  const nodeErrors = useEditorStore((s) => s.nodeErrors);
+  const shapeErrorNodeId = useEditorStore((s) => s.shapeErrorNodeId);
+  const nodeShapes = useEditorStore((s) => s.nodeShapes);
+
   if (!selectedNode) return <ModelSummaryDashboard />;
 
   const params       = (selectedNode.data.params as any[]) || [];
@@ -408,11 +413,23 @@ export function PropertiesPanel() {
   const shapeParams  = params.filter((p: any) => p.section === 'shape');
   const basicParams  = params.filter((p: any) => !p.section || p.section === 'basic');
   const advancedParams = params.filter((p: any) => p.section === 'advanced');
-  const inferredShapes = (selectedNode.data.inferredShapes as Record<string, any>) || {};
+  const inferredShapes = (nodeShapes[selectedNode.id] || selectedNode.data.inferredShapes || {}) as Record<string, any>;
+  const nodeErrorMsg = nodeErrors?.[selectedNode.id] || (shapeErrorNodeId === selectedNode.id ? 'Shape mismatch detected on this layer.' : null);
   const incomingEdges  = edges.filter((e) => e.target === selectedNode.id);
 
   return (
     <div className="flex flex-col gap-4">
+      {/* Error banner in Inspector when selected node has a shape error */}
+      {nodeErrorMsg && (
+        <div className="flex items-start gap-2 bg-[#e54545]/15 border border-[#e54545]/50 rounded-[3px] px-2.5 py-2 text-[11px] text-[#fca5a5]">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#e54545] mt-0.5" />
+          <div className="flex flex-col gap-0.5 min-w-0">
+            <span className="font-semibold text-[#e54545] text-[10px] uppercase tracking-wider">Shape Error</span>
+            <span className="font-mono text-[10.5px] break-words leading-snug">{nodeErrorMsg}</span>
+          </div>
+        </div>
+      )}
+
       {/* Node header */}
       <div className="pb-3 border-b border-[#363636]">
         <div className="flex items-center justify-between mb-2">
@@ -561,17 +578,38 @@ export function PropertiesPanel() {
       {Object.keys(inferredShapes).length > 0 && (
         <div className="flex flex-col gap-3 border-b border-[#363636] pb-3">
           <div className="text-[10px] uppercase tracking-wider text-[#555]">Tensor Shapes</div>
-          {Object.entries(inferredShapes).map(([port, shape]) => (
-            <div key={port} className="flex flex-col gap-1">
-              <div className="flex items-center justify-between">
-                <label className="text-[11px] text-[#aaa] capitalize flex items-center gap-1.5">
-                  Port: {port.replace(/_/g, ' ')}
-                  <span className="text-[9px] font-mono text-[#555] bg-[#252525] border border-[#363636] px-1 py-px rounded-sm">inferred</span>
-                </label>
+          {Object.entries(inferredShapes).map(([port, shape]) => {
+            const isAny = Array.isArray(shape) && shape.some((d: any) =>
+              Array.isArray(d)
+                ? d.some((inner: any) => String(inner).toUpperCase() === 'ANY')
+                : String(d).toUpperCase() === 'ANY'
+            );
+            return (
+              <div key={port} className="flex flex-col gap-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] text-[#aaa] capitalize flex items-center gap-1.5">
+                    Port: {port.replace(/_/g, ' ')}
+                    <span className={`text-[9px] font-mono px-1 py-px rounded-sm border ${
+                      isAny
+                        ? 'text-[#f59e0b] bg-[#f59e0b]/10 border-[#f59e0b]/40'
+                        : 'text-[#555] bg-[#252525] border-[#363636]'
+                    }`}>
+                      {isAny ? 'unresolved (ANY)' : 'inferred'}
+                    </span>
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  className={`w-full bg-[#1e1e1e] border rounded-[3px] px-2 py-1.5 text-[12px] font-mono cursor-not-allowed ${
+                    isAny ? 'border-[#f59e0b]/50 text-[#f59e0b]' : 'border-[#3a3a3a] text-[#555]'
+                  }`}
+                  value={JSON.stringify(shape)}
+                  readOnly
+                  disabled
+                />
               </div>
-              <input type="text" className="w-full bg-[#1e1e1e] border border-[#3a3a3a] rounded-[3px] px-2 py-1.5 text-[12px] text-[#555] font-mono cursor-not-allowed" value={JSON.stringify(shape)} readOnly disabled />
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

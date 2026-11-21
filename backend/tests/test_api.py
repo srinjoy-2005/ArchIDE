@@ -87,6 +87,8 @@ async def test_compile_success():
         data = response.json()
         assert "files" in data
         assert "nn.Linear" in data["files"]["main"]
+        # Issue #30: Ensure unreferenced modules in workspace/graphs are NOT compiled or included
+        assert set(data["files"].keys()) == {"main"}
 
 @pytest.mark.anyio
 async def test_save_and_load_state(tmp_path):
@@ -235,6 +237,213 @@ class TopNet(nn.Module):
         assert data["success"] is True
         assert "main" in data["graphs"]
         assert "modules/block" in data["graphs"]
+        # TopNet should inherit Conv2d input shape (1, 3, 224, 224) from Block and validate cleanly
+        assert data["shape_errors"] == []
+
+
+@pytest.mark.anyio
+async def test_linear_string_int_coercion():
+    """Regression: Linear(in_features='64') receiving (2, 64) must not raise 'expected 64, got 64'."""
+    nodes = [
+        {"id": "n1", "data": {"block_id": "input", "label": "Input", "paramValues": {"shape": "(2, 64)"}}},
+        {"id": "n2", "data": {"block_id": "linear", "label": "FC1", "paramValues": {"in_features": "64", "out_features": "64"}}},
+        {"id": "n3", "data": {"block_id": "linear", "label": "FC2", "paramValues": {"in_features": 64, "out_features": 10}}},
+        {"id": "n4", "data": {"block_id": "output", "label": "Output", "paramValues": {}}},
+    ]
+    edges = [
+        {"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"},
+        {"id": "e2", "source": "n2", "sourceHandle": "out", "target": "n3", "targetHandle": "in"},
+        {"id": "e3", "source": "n3", "sourceHandle": "out", "target": "n4", "targetHandle": "in"},
+    ]
+    payload = wrap_payload(nodes, edges)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post("/api/check", json=payload)
+        assert res.status_code == 200
+        shapes = res.json()["node_shapes"]
+        assert shapes["n2"]["out"] == [2, 64]
+        assert shapes["n3"]["out"] == [2, 10]
+
+
+@pytest.mark.anyio
+async def test_compile_does_not_write_disk_by_default(tmp_path):
+    """Compile must not write to disk unless write_to_disk=True."""
+    nodes = [
+        {"id": "n1", "data": {"block_id": "input", "label": "Input", "paramValues": {"shape": "(2, 10)"}}},
+        {"id": "n2", "data": {"block_id": "linear", "label": "Linear", "paramValues": {"in_features": 10, "out_features": 5}}},
+        {"id": "n3", "data": {"block_id": "output", "label": "Output", "paramValues": {}}},
+    ]
+    edges = [
+        {"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"},
+        {"id": "e2", "source": "n2", "sourceHandle": "out", "target": "n3", "targetHandle": "in"},
+    ]
+    out_dir = tmp_path / "session_out"
+    payload = {**wrap_payload(nodes, edges), "write_to_disk": False, "output_dir": str(out_dir)}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post("/api/compile", json=payload)
+        assert res.status_code == 200
+        assert not (out_dir / "python" / "main.py").exists()
+
+        # Now explicitly enable write_to_disk=True
+        payload_write = {**wrap_payload(nodes, edges), "write_to_disk": True, "output_dir": str(out_dir)}
+        res2 = await client.post("/api/compile", json=payload_write)
+        assert res2.status_code == 200
+        assert (out_dir / "python" / "main.py").exists()
+
+
+@pytest.mark.anyio
+async def test_api_decompile_difficult_multiclass_hybrid():
+    """Complex multi-class hybrid (ConvStem + ResidualMLP with passthrough Dropout/GELU + TopHybridNet)."""
+    code = """
+import torch
+import torch.nn as nn
+
+class ResidualMLP(nn.Module):
+    def __init__(self, dim: int = 64):
+        super().__init__()
+        self.drop = nn.Dropout(0.1)
+        self.fc1 = nn.Linear(dim, 128)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(128, dim)
+
+    def forward(self, x):
+        h = self.drop(x)
+        h = self.fc1(h)
+        h = self.act(h)
+        h = self.fc2(h)
+        return x + h
+
+class ConvStem(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(3, 32, 3, padding=1)
+        self.bn = nn.BatchNorm2d(32)
+        self.relu = nn.ReLU()
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = self.bn(x)
+        return self.relu(x)
+
+class TopHybridNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.stem = ConvStem()
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.flat = nn.Flatten(1)
+        self.proj = nn.Linear(32, 64)
+        self.mlp = ResidualMLP(dim=64)
+        self.head = nn.Linear(64, 10)
+
+    def forward(self, x):
+        x = self.stem(x)
+        x = self.pool(x)
+        x = self.flat(x)
+        x = self.proj(x)
+        x = self.mlp(x)
+        return self.head(x)
+"""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post("/api/decompile", json={"code": code, "file_name": "main.py", "validate_graph": True})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["success"] is True
+        assert "main" in data["graphs"]
+        assert "modules/convstem" in data["graphs"]
+        assert "modules/residualmlp" in data["graphs"]
+        # Validate cleanly with zero shape errors and concrete final output shape [1, 10]
+        assert data["shape_errors"] == []
+        assert data["node_shapes"] is not None
+        assert data["node_shapes"]["out"]["in"] == [[1, 10]]
+
+
+@pytest.mark.anyio
+async def test_api_decompile_surfaces_shape_errors_without_blocking():
+    """Broken PyTorch code still decompiles into a graph AND returns structured shape_errors + partial shapes."""
+    code = """
+import torch
+import torch.nn as nn
+
+class BrokenNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(64, 32)
+        self.fc2 = nn.Linear(99, 10)
+
+    def forward(self, x):
+        x = self.fc1(x)
+        return self.fc2(x)
+"""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post("/api/decompile", json={"code": code, "file_name": "main.py", "validate_graph": True})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["success"] is True
+        assert "main" in data["graphs"]
+        assert len(data["shape_errors"]) == 1
+        assert "expected in_features=99" in data["shape_errors"][0]["message"]
+        assert data["node_shapes"] is not None
+
+
+@pytest.mark.anyio
+async def test_api_decompile_residual_block_shortcut_first_no_default_args():
+    """Regression: ResidualBlock calling opaque self.shortcut(x) before self.conv1(x) with no-default int args."""
+    code = """
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class ResidualBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=stride, bias=False),
+                nn.BatchNorm2d(out_channels),
+            )
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = self.shortcut(x)
+        out = F.gelu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        return F.gelu(out + identity)
+
+class Model(nn.Module):
+    def __init__(self, in_channels: int = 3, num_classes: int = 10):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, 64, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.GELU(),
+        )
+        self.stage1 = nn.Sequential(
+            ResidualBlock(64, 64, stride=1),
+        )
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.classifier = nn.Sequential(nn.Flatten(), nn.Linear(64, num_classes))
+
+    def forward(self, x_input: torch.Tensor) -> torch.Tensor:
+        x = self.stem(x_input)
+        x = self.stage1(x)
+        x = self.pool(x)
+        return self.classifier(x)
+"""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post("/api/decompile", json={"code": code, "file_name": "main.py", "validate_graph": True})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["success"] is True
+        assert data["shape_errors"] == []
+        rb = data["graphs"]["modules/residualblock"]
+        rb_in = next(n for n in rb["nodes"] if n["id"] == "in")
+        assert rb_in["data"]["paramValues"]["shape"] == "(1, 64, 224, 224)"
+
+
 
 
 
