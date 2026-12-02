@@ -60,11 +60,19 @@ class CompileRequest(BaseModel):
     main_graph_id: str
     graphs: Dict[str, GraphData]
     file_paths: Dict[str, str] = {}
+    scope: str = "all"  # "all" | "active"
+    active_graph_id: Optional[str] = None
+    fail_fast: bool = False
+    write_to_disk: bool = False
+    output_dir: Optional[str] = None
 
 class CheckRequest(BaseModel):
     main_graph_id: str
     graphs: Dict[str, GraphData]
     file_paths: Dict[str, str] = {}
+    scope: str = "all"  # "all" | "active"
+    active_graph_id: Optional[str] = None
+    fail_fast: bool = False
 
 class FolderData(BaseModel):
     id: str
@@ -123,4 +131,5 @@ class DecompileResponse(BaseModel):
     error: Optional[str] = None
     node_shapes: Optional[Dict[str, Any]] = None
     node_params: Optional[Dict[str, Any]] = None
+    shape_errors: List[Dict[str, Any]] = []
 

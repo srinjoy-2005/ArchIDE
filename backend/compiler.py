@@ -1,5 +1,5 @@
 from models import CompileRequest, Node, Edge, PortDef, BlockDef, NodeData, ParamDef
-from typing import List, Dict, Tuple, Any, Optional
+from typing import List, Dict, Tuple, Any, Optional, Set
 from blocks import get_block_by_id, BaseBlock
 import re
 
@@ -50,11 +50,19 @@ def _label_to_identifier(label: str) -> str:
 
 class ShapeError(Exception):
     """Raised when a shape mismatch is detected during static analysis."""
-    def __init__(self, message: str, node_id: str, node_label: str, edge_ids: List[str] | None = None):
+    def __init__(self, message: str, node_id: str, node_label: str, edge_ids: List[str] | None = None,
+                 graph_id: str | None = None, call_path: List[Dict[str, str]] | None = None,
+                 errors: List['ShapeError'] | None = None):
         super().__init__(message)
         self.node_id = node_id
         self.node_label = node_label
         self.edge_ids = edge_ids or []
+        self.instance_nodes: List[str] = []  # custom-module instance node ids, outermost first
+        self.graph_id = graph_id
+        # Chain [{graph_id, node_id}, ...] from the root graph down to the submodule
+        # instance whose graph contains the failing node (empty if failure is in root).
+        self.call_path = call_path or []
+        self.errors = errors or []
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +116,45 @@ def _resolve_custom_dep(node: Node, graphs: Dict[str, Any]) -> Optional[str]:
         ):
             return g_path
     return None
+
+
+def _find_call_path(graphs: Dict[str, Any], root_id: str, target_gid: str) -> List[Dict[str, str]]:
+    """BFS over custom module references to find root -> target_gid (any depth)."""
+    if root_id == target_gid or root_id not in graphs:
+        return []
+    queue = [(root_id, [])]
+    seen = {root_id}
+    while queue:
+        gid, path = queue.pop(0)
+        g = graphs.get(gid)
+        if not g:
+            continue
+        for n in getattr(g, "nodes", []):
+            dep_id = _resolve_custom_dep(n, graphs)
+            if dep_id and dep_id in graphs and dep_id not in seen:
+                step = path + [{"graph_id": gid, "node_id": n.id}]
+                if dep_id == target_gid:
+                    return step
+                seen.add(dep_id)
+                queue.append((dep_id, step))
+    return []
+
+
+def _get_transitive_deps(graphs: Dict[str, Any], root_id: str) -> Set[str]:
+    """Find all graphs needed directly or indirectly by root_id."""
+    needed = {root_id}
+    queue = [root_id]
+    while queue:
+        curr = queue.pop(0)
+        if curr not in graphs:
+            continue
+        g = graphs[curr]
+        for n in getattr(g, "nodes", []):
+            dep_id = _resolve_custom_dep(n, graphs)
+            if dep_id and dep_id in graphs and dep_id not in needed:
+                needed.add(dep_id)
+                queue.append(dep_id)
+    return needed
 
 
 def topological_sort_graphs(graphs: Dict[str, Any]) -> List[str]:
@@ -300,21 +347,41 @@ class CustomModuleBlock(BaseBlock):
                 variables=getattr(self.dep_graph, "variables", []) or []
             )
             
+            sub_output_nodes = [n for n in sub_nodes if _resolve_block_id(n) == "output"]
             out_shapes = {}
-            for port in self.definition.outputs:
+            for idx, port in enumerate(self.definition.outputs):
                 out_shape_dict = sub_shapes.get(port.id, {})
+                if not out_shape_dict and idx < len(sub_output_nodes):
+                    out_shape_dict = sub_shapes.get(sub_output_nodes[idx].id, {})
                 shape = out_shape_dict.get("in", ("ANY",))
                 if isinstance(shape, list):
                     shape = shape[0] if shape else ("ANY",)
-                out_shapes[port.id] = tuple(shape) if isinstance(shape, (list, tuple)) else (shape,)
+                resolved = tuple(shape) if isinstance(shape, (list, tuple)) else (shape,)
+                out_shapes[port.id] = resolved
+                out_shapes[f"out_{idx+1}"] = resolved
+                if idx == 0 or len(self.definition.outputs) == 1:
+                    out_shapes["out"] = resolved
             return out_shapes
         except ShapeError as se:
-            raise ShapeError(
+            # Innermost failing graph = the module graph we are inlining (unless a deeper one already tagged it)
+            inner_gid = se.graph_id or next((g for g, d in self.graphs.items() if d is self.dep_graph), None)
+            err = ShapeError(
                 message=f"In module '{self.definition.name}': {se}",
                 node_id=se.node_id,
                 node_label=se.node_label,
-                edge_ids=se.edge_ids
-            ) from se
+                edge_ids=se.edge_ids,
+                graph_id=inner_gid,
+            )
+            err.instance_nodes = list(getattr(se, "instance_nodes", []))
+            raise err from se
+        except ValueError as ve:
+            inner_gid = next((g for g, d in self.graphs.items() if d is self.dep_graph), None)
+            raise ShapeError(
+                message=f"In module '{self.definition.name}': {ve}",
+                node_id=self.definition.id,
+                node_label=self.definition.name,
+                graph_id=inner_gid,
+            ) from ve
         except Exception:
             return {port.id: ("ANY",) for port in self.definition.outputs}
 
@@ -495,17 +562,34 @@ def _resolve_node_block(node: Node, graphs: Dict[str, Any], edges: Optional[List
 # Shape Inference Pass
 # ---------------------------------------------------------------------------
 
-def shape_inference_multi_graph(graphs: Dict[str, Any], main_graph_id: str):
+def shape_inference_multi_graph(
+    graphs: Dict[str, Any],
+    main_graph_id: str,
+    scope: str = "all",
+    active_graph_id: Optional[str] = None,
+    fail_fast: bool = False,
+):
     """
-    Runs shape inference over all graphs. We return node shapes aggregated by node_id
-    across all graphs since node IDs are unique.
+    Runs shape inference over all graphs (or active graph and its dependencies if scope='active').
+    Returns per-node output shapes and auto-inferred parameters, collecting all errors.
     """
-    sorted_gids = topological_sort_graphs(graphs)
+    if scope == "active":
+        target_id = active_graph_id or main_graph_id
+        deps = _get_transitive_deps(graphs, target_id)
+        active_graphs = {gid: graphs[gid] for gid in deps if gid in graphs}
+        root_id = target_id
+    else:
+        active_graphs = graphs
+        root_id = main_graph_id
+
+    sorted_gids = topological_sort_graphs(active_graphs)
     all_node_shapes = {}
     all_node_params = {}
-    
+    all_errors: List[ShapeError] = []
+    failed_submodules: Set[str] = set()
+
     for gid in sorted_gids:
-        graph_data = graphs[gid]
+        graph_data = active_graphs[gid]
         working_nodes = [
             Node(
                 id=n.id,
@@ -523,24 +607,77 @@ def shape_inference_multi_graph(graphs: Dict[str, Any], main_graph_id: str):
         ]
         sorted_nodes = topological_sort(working_nodes, graph_data.edges)
         variables = getattr(graph_data, "variables", []) or []
-        ns, np = shape_inference_pass(sorted_nodes, graph_data.edges, graphs, variables=variables)
-        all_node_shapes.update(ns)
-        all_node_params.update(np)
-        
-        # Apply inferred parameters back to the main graph only
-        if gid == main_graph_id:
+
+        graph_errors = [] if not fail_fast else None
+        try:
+            ns, np = shape_inference_pass(
+                sorted_nodes,
+                graph_data.edges,
+                active_graphs,
+                variables=variables,
+                fail_fast=fail_fast,
+                errors=graph_errors,
+                current_graph_id=gid,
+                failed_submodules=failed_submodules,
+            )
+            all_node_shapes.update(ns)
+            all_node_params.update(np)
+        except ShapeError as e:
+            path = _find_call_path(active_graphs, root_id, gid)
+            if e.graph_id is None:
+                e.graph_id = gid  # failure local to this graph
+            else:
+                cur = gid
+                by_id = {n.id: n for n in active_graphs[gid].nodes}
+                for nid in e.instance_nodes:
+                    path.append({"graph_id": cur, "node_id": nid})
+                    cur = getattr(by_id[nid].data, "custom_module_id", "") or cur
+                    by_id = {n.id: n for n in active_graphs[cur].nodes} if cur in active_graphs else {}
+            e.call_path = path
+            e.node_shapes = all_node_shapes
+            raise
+
+        if graph_errors:
+            failed_submodules.add(gid)
+            for err in graph_errors:
+                if err.graph_id is None:
+                    err.graph_id = gid
+                path = _find_call_path(active_graphs, root_id, gid)
+                if err.instance_nodes:
+                    cur = gid
+                    by_id = {n.id: n for n in active_graphs[gid].nodes}
+                    for nid in err.instance_nodes:
+                        path.append({"graph_id": cur, "node_id": nid})
+                        cur = getattr(by_id[nid].data, "custom_module_id", "") or cur
+                        by_id = {n.id: n for n in active_graphs[cur].nodes} if cur in active_graphs else {}
+                err.call_path = path
+                all_errors.append(err)
+
+        # Apply inferred parameters back to the root graph only
+        if gid == root_id:
             for n in graph_data.nodes:
                 if n.id in np:
                     n.data.paramValues.update(np[n.id])
-        
+
+    if all_errors:
+        first_err = all_errors[0]
+        first_err.errors = all_errors
+        first_err.node_shapes = all_node_shapes
+        raise first_err
+
     return all_node_shapes, all_node_params
+
 
 def shape_inference_pass(
     sorted_nodes: List[Node],
     edges: List[Edge],
     graphs: Dict[str, Any] | None = None,
     initial_input_shapes: Dict[str, Tuple] | None = None,
-    variables: List[Any] | None = None
+    variables: List[Any] | None = None,
+    fail_fast: bool = False,
+    errors: Optional[List[ShapeError]] = None,
+    current_graph_id: Optional[str] = None,
+    failed_submodules: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, Dict[str, Tuple]], Dict[str, Dict[str, Any]]]:
     graphs = graphs or {}
     node_ids = {node.id for node in sorted_nodes}
@@ -549,11 +686,23 @@ def shape_inference_pass(
     tensor_shapes: Dict[str, Tuple] = {}
     node_out_shapes: Dict[str, Dict[str, Tuple]] = {}
     updated_node_params: Dict[str, Dict[str, Any]] = {}
+    poisoned_nodes: Set[str] = set()
 
     for node in sorted_nodes:
-        block_id = node.data.block_id
+        block_id = _resolve_block_id(node)
         block = _resolve_node_block(node, graphs, valid_edges)
         if not block:
+            continue
+
+        # If referencing a submodule that already failed in standalone check, poison and continue
+        dep_id = _resolve_custom_dep(node, graphs) if block_id == "custom" else None
+        if dep_id and failed_submodules and dep_id in failed_submodules:
+            poisoned_nodes.add(node.id)
+            out_shapes = {p.id: ("ANY",) for p in getattr(block, "definition", BlockDef).outputs}
+            out_shapes["out"] = ("ANY",)
+            for port_id, shape in out_shapes.items():
+                tensor_shapes[f"{node.id}_{port_id}"] = shape
+            node_out_shapes[node.id] = out_shapes
             continue
 
         incoming: Dict[str, Any] = {}
@@ -590,29 +739,25 @@ def shape_inference_pass(
                 else:
                     incoming[port.id] = ("ANY",)
 
+        has_poisoned_input = any(e.source in poisoned_nodes for e in valid_edges if e.target == node.id)
         original_params = dict(node.data.paramValues)
 
         # Dual-Evaluation: substitute variable defaults to compute shapes
         params_for_inference = dict(node.data.paramValues)
         if variables:
-            var_map = {v.name: v for v in variables}
             var_defaults = {v.name: v.default for v in variables}
-            # Build a param-type lookup from the block definition
-            param_type_map = {p.name: p.type for p in block.definition.params}
             for k, v in list(params_for_inference.items()):
                 if isinstance(v, str) and "@var:" in v:
                     try:
                         parsed = v
                         for v_name, v_def in var_defaults.items():
                             parsed = re.sub(fr'@var:{v_name}\b', str(v_def), parsed)
-                        # Evaluate basic math if it looks purely numeric
                         if re.match(r'^[0-9+\-*/().\s]+$', parsed):
                             params_for_inference[k] = eval(parsed, {"__builtins__": None}, {})
                         else:
-                            # Write back the substituted string as-is (e.g. shape = "(22,224)")
                             params_for_inference[k] = parsed
                     except Exception:
-                        pass # Ignore and pass raw string if it fails
+                        pass
                 elif isinstance(v, (list, tuple)):
                     substituted = []
                     for item in v:
@@ -629,7 +774,7 @@ def shape_inference_pass(
                                 pass
                         substituted.append(item)
                     params_for_inference[k] = tuple(substituted) if isinstance(v, tuple) else substituted
-        
+
         # Handle input node override if provided via initial_input_shapes
         if block_id in {"input", "gourav"} and initial_input_shapes and node.id in initial_input_shapes:
             override_shape = initial_input_shapes[node.id]
@@ -640,16 +785,49 @@ def shape_inference_pass(
         else:
             try:
                 out_shapes = block.infer_shapes(incoming, params_for_inference)
+            except ShapeError as se_inner:
+                if se_inner.graph_id is not None:
+                    se_inner.instance_nodes.insert(0, node.id)
+                if fail_fast or errors is None:
+                    raise
+                else:
+                    errors.append(se_inner)
+                    poisoned_nodes.add(node.id)
+                    out_shapes = {p.id: ("ANY",) for p in getattr(block, "definition", BlockDef).outputs}
+                    out_shapes["out"] = ("ANY",)
             except ValueError as exc:
-                raise ShapeError(
-                    message=str(exc),
-                    node_id=node.id,
-                    node_label=node.data.label,
-                    edge_ids=incoming_edge_ids,
-                ) from exc
+                if has_poisoned_input:
+                    # Suppress cascading false alarms from upstream errors
+                    poisoned_nodes.add(node.id)
+                    out_shapes = {p.id: ("ANY",) for p in getattr(block, "definition", BlockDef).outputs}
+                    out_shapes["out"] = ("ANY",)
+                else:
+                    err = ShapeError(
+                        message=str(exc),
+                        node_id=node.id,
+                        node_label=node.data.label,
+                        edge_ids=incoming_edge_ids,
+                        graph_id=current_graph_id,
+                    )
+                    if fail_fast or errors is None:
+                        raise err from exc
+                    else:
+                        errors.append(err)
+                        poisoned_nodes.add(node.id)
+                        out_shapes = {p.id: ("ANY",) for p in getattr(block, "definition", BlockDef).outputs}
+                        out_shapes["out"] = ("ANY",)
 
         for port_id, shape in out_shapes.items():
             tensor_shapes[f"{node.id}_{port_id}"] = shape
+
+        # Ensure declared outputs in node.data are present in tensor_shapes
+        for idx, declared_port in enumerate(getattr(node.data, "outputs", []) or []):
+            dp_id = getattr(declared_port, "id", None) or (declared_port.get("id") if isinstance(declared_port, dict) else None)
+            if dp_id and f"{node.id}_{dp_id}" not in tensor_shapes:
+                if f"out_{idx+1}" in out_shapes:
+                    tensor_shapes[f"{node.id}_{dp_id}"] = out_shapes[f"out_{idx+1}"]
+                elif "out" in out_shapes:
+                    tensor_shapes[f"{node.id}_{dp_id}"] = out_shapes["out"]
 
         for k, v in params_for_inference.items():
             if k in original_params and original_params[k] in (-1, "?", "") and v not in (-1, "?", ""):
@@ -715,18 +893,35 @@ def _build_output_var(
     return base if count == 1 else f"{base}_{count}"
 
 
-def generate_pytorch_code(graphs: Dict[str, Any], main_graph_id: str, file_paths: Dict[str, str]|None = None) -> Tuple[Dict[str, str], Dict, Dict]:
+def generate_pytorch_code(
+    graphs: Dict[str, Any],
+    main_graph_id: str,
+    file_paths: Dict[str, str]|None = None,
+    scope: str = "all",
+    active_graph_id: Optional[str] = None
+) -> Tuple[Dict[str, str], Dict, Dict]:
     if file_paths is None:
         file_paths = {}
-    
-    sorted_gids = topological_sort_graphs(graphs)
-    all_node_shapes, all_node_params = shape_inference_multi_graph(graphs, main_graph_id)
-    
+
+    if scope == "active":
+        target_id = active_graph_id or main_graph_id
+        deps = _get_transitive_deps(graphs, target_id)
+        target_graphs = {gid: graphs[gid] for gid in deps if gid in graphs}
+        root_id = target_id
+    else:
+        target_graphs = graphs
+        root_id = main_graph_id
+
+    sorted_gids = topological_sort_graphs(target_graphs)
+    all_node_shapes, all_node_params = shape_inference_multi_graph(
+        graphs, root_id, scope=scope, active_graph_id=active_graph_id, fail_fast=False
+    )
+
     files = {}
-    
+
     for gid in sorted_gids:
-        graph_data = graphs[gid]
-        is_main = (gid == main_graph_id)
+        graph_data = target_graphs[gid]
+        is_main = (gid == root_id)
         if is_main and (gid == "main" or len(graphs) == 1 or graph_data.name.lower() in ("main", "model", "")):
             class_name = "Model"
         else:

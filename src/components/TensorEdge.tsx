@@ -81,9 +81,11 @@ const TensorEdge = ({
 
   // The shape flowing through this edge = output shape of the source node at the source handle
   const handleId = sourceHandleId || 'out';
-  const shape = nodeShapes[source]?.[handleId];
+  const shape = nodeShapes[source]?.[handleId] ?? nodeShapes[source]?.['out'];
   const shapeStr = fmtShape(shape);
   const hasShape = shapeStr !== '';
+  const isAny = Array.isArray(shape) && shape.some((d: any) => String(d).toUpperCase() === 'ANY');
+  const accentColor = isAny ? '#f59e0b' : '#2d8cf0';
 
   return (
     <>
@@ -106,7 +108,9 @@ const TensorEdge = ({
         style={{
           ...style,
           stroke: hovered
-            ? '#2d8cf0'
+            ? accentColor
+            : isAny
+            ? 'rgba(245, 158, 11, 0.5)'
             : selected
             ? '#505050'
             : '#3a3a3a',
@@ -127,15 +131,17 @@ const TensorEdge = ({
             }}
             onMouseEnter={() => setHovered(true)}
           >
-            <div className="flex items-center gap-1.5 bg-[#1a1a1a] border border-[#2d8cf0]/50 rounded-[3px] px-2.5 py-1 shadow-xl whitespace-nowrap">
+            <div className={`flex items-center gap-1.5 bg-[#1a1a1a] border ${isAny ? 'border-[#f59e0b]/60' : 'border-[#2d8cf0]/50'} rounded-[3px] px-2.5 py-1 shadow-xl whitespace-nowrap`}>
               {/* Tensor icon */}
               <svg width="10" height="10" viewBox="0 0 10 10" className="flex-shrink-0">
-                <rect x="0" y="0" width="4.5" height="4.5" rx="0.5" fill="#2d8cf0" opacity="0.8" />
-                <rect x="5.5" y="0" width="4.5" height="4.5" rx="0.5" fill="#2d8cf0" opacity="0.5" />
-                <rect x="0" y="5.5" width="4.5" height="4.5" rx="0.5" fill="#2d8cf0" opacity="0.5" />
-                <rect x="5.5" y="5.5" width="4.5" height="4.5" rx="0.5" fill="#2d8cf0" opacity="0.3" />
+                <rect x="0" y="0" width="4.5" height="4.5" rx="0.5" fill={accentColor} opacity="0.8" />
+                <rect x="5.5" y="0" width="4.5" height="4.5" rx="0.5" fill={accentColor} opacity="0.5" />
+                <rect x="0" y="5.5" width="4.5" height="4.5" rx="0.5" fill={accentColor} opacity="0.5" />
+                <rect x="5.5" y="5.5" width="4.5" height="4.5" rx="0.5" fill={accentColor} opacity="0.3" />
               </svg>
-              <span className="text-[11px] font-mono text-[#7ec8e3]">[{shapeStr}]</span>
+              <span className={`text-[11px] font-mono ${isAny ? 'text-[#f59e0b]' : 'text-[#7ec8e3]'}`}>
+                [{shapeStr}{isAny ? ' · unresolved' : ''}]
+              </span>
             </div>
           </div>
         </EdgeLabelRenderer>
@@ -153,7 +159,7 @@ const TensorEdge = ({
             }}
           >
             <div
-              className="w-1.5 h-1.5 rounded-full bg-[#2d8cf0] opacity-40"
+              className={`w-1.5 h-1.5 rounded-full ${isAny ? 'bg-[#f59e0b] opacity-80' : 'bg-[#2d8cf0] opacity-40'}`}
             />
           </div>
         </EdgeLabelRenderer>

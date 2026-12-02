@@ -57,42 +57,67 @@ def get_block_docs(block_id: str):
 @app.post("/api/compile")
 def compile_graph(request: CompileRequest):
     try:
-        # Load any missing submodules from workspace/graphs if not provided in payload
+        # Load missing submodules from workspace/graphs ONLY IF explicitly referenced by a node
         graphs = dict(request.graphs)
         file_paths = dict(request.file_paths)
         graphs_dir = os.path.join(os.path.dirname(__file__), '../workspace/graphs')
         if os.path.exists(graphs_dir):
-            for root, _, g_files in os.walk(graphs_dir):
-                for f in g_files:
-                    if f.endswith(".arch"):
-                        full_path = os.path.join(root, f)
-                        rel = os.path.relpath(full_path, graphs_dir)
-                        key = rel[:-5]
-                        if key not in graphs:
-                            try:
-                                with open(full_path, "r", encoding="utf-8") as fp:
-                                    d = json.load(fp)
-                                nodes = [Node(id=n["id"], data=NodeData(**n["data"]), position=n.get("position")) for n in d.get("nodes", [])]
-                                edges = [Edge(**e) for e in d.get("edges", [])]
-                                vars = [ArchVariableModel(**v) for v in (d.get("variables") or d.get("parameters") or []) if isinstance(v, dict)]
-                                graphs[key] = GraphData(name=d.get("name", key), nodes=nodes, edges=edges, variables=vars)
-                                file_paths[key] = key
-                            except Exception:
-                                pass
+            queue = list(graphs.keys())
+            while queue:
+                gid = queue.pop(0)
+                g = graphs.get(gid)
+                if not g:
+                    continue
+                for n in getattr(g, "nodes", []):
+                    b_id = getattr(n.data, "block_id", "").lower().strip()
+                    if b_id in ("custom", "custom_module"):
+                        dep_id = getattr(n.data, "custom_module_id", "") or getattr(n.data, "label", "")
+                        clean_dep = dep_id.replace(".arch", "").strip("/")
+                        if clean_dep and clean_dep not in graphs:
+                            candidates = [
+                                os.path.join(graphs_dir, f"{clean_dep}.arch"),
+                                os.path.join(graphs_dir, f"modules/{clean_dep}.arch"),
+                            ]
+                            for candidate in candidates:
+                                if os.path.isfile(candidate):
+                                    rel = os.path.relpath(candidate, graphs_dir)
+                                    key = rel[:-5].replace("\\", "/")
+                                    if key not in graphs:
+                                        try:
+                                            with open(candidate, "r", encoding="utf-8") as fp:
+                                                d = json.load(fp)
+                                            nodes = [Node(id=item["id"], data=NodeData(**item["data"]), position=item.get("position")) for item in d.get("nodes", [])]
+                                            edges = [Edge(**e) for e in d.get("edges", [])]
+                                            vars = [ArchVariableModel(**v) for v in (d.get("variables") or d.get("parameters") or []) if isinstance(v, dict)]
+                                            graphs[key] = GraphData(name=d.get("name", key), nodes=nodes, edges=edges, variables=vars)
+                                            file_paths[key] = key
+                                            queue.append(key)
+                                            break
+                                        except Exception:
+                                            pass
 
         files, node_shapes, node_params = generate_pytorch_code(
-            graphs, request.main_graph_id, file_paths
+            graphs,
+            request.main_graph_id,
+            file_paths,
+            scope=request.scope,
+            active_graph_id=request.active_graph_id,
         )
         
-        # Dump files to workspace/python
-        python_dir = os.path.join(os.path.dirname(__file__), '../workspace/python')
-        os.makedirs(python_dir, exist_ok=True)
-        
-        for path_key, code_content in files.items():
-            out_file = os.path.join(python_dir, f"{path_key}.py")
-            os.makedirs(os.path.dirname(out_file), exist_ok=True)
-            with open(out_file, "w", encoding="utf-8") as f:
-                f.write(code_content)
+        # Only write compiled Python files to disk when explicitly requested by the session
+        if request.write_to_disk:
+            from storage import resolve_dir
+            if request.output_dir:
+                python_dir = str(resolve_dir(request.output_dir) / "python")
+            else:
+                python_dir = os.path.join(os.path.dirname(__file__), '../workspace/python')
+            os.makedirs(python_dir, exist_ok=True)
+
+            for path_key, code_content in files.items():
+                out_file = os.path.join(python_dir, f"{path_key}.py")
+                os.makedirs(os.path.dirname(out_file), exist_ok=True)
+                with open(out_file, "w", encoding="utf-8") as f:
+                    f.write(code_content)
                 
         # Convert tuples to lists for JSON serialisation
         serialisable_shapes = {
@@ -104,6 +129,12 @@ def compile_graph(request: CompileRequest):
         print_payloads(request, resp)
         return resp
     except ShapeError as e:
+        all_errs = getattr(e, "errors", None) or [e]
+        partial_shapes = getattr(e, "node_shapes", None) or {}
+        serialisable_partial = {
+            node_id: {port: list(shape) for port, shape in ports.items()}
+            for node_id, ports in partial_shapes.items()
+        }
         raise HTTPException(
             status_code=422,
             detail={
@@ -111,6 +142,22 @@ def compile_graph(request: CompileRequest):
                 "message": str(e),
                 "node_id": e.node_id,
                 "node_label": e.node_label,
+                "graph_id": e.graph_id,
+                "call_path": e.call_path,
+                "edge_ids": e.edge_ids,
+                "node_shapes": serialisable_partial,
+                "errors": [
+                    {
+                        "error": "ShapeMismatch",
+                        "message": str(err),
+                        "node_id": err.node_id,
+                        "node_label": err.node_label,
+                        "graph_id": err.graph_id,
+                        "call_path": err.call_path,
+                        "edge_ids": err.edge_ids,
+                    }
+                    for err in all_errs
+                ],
             },
         )
     except ValueError as e:
@@ -120,20 +167,32 @@ def compile_graph(request: CompileRequest):
 def check_shapes(request: CheckRequest):
     """
     Runs the static shape inference pass without generating code.
-    Returns per-node output shapes and auto-inferred parameters, or a structured error on the first mismatch.
+    Returns per-node output shapes and auto-inferred parameters, collecting all errors.
     """
     try:
         from compiler import shape_inference_multi_graph
-        node_shapes, node_params = shape_inference_multi_graph(request.graphs, request.main_graph_id)
+        node_shapes, node_params = shape_inference_multi_graph(
+            request.graphs,
+            request.main_graph_id,
+            scope=request.scope,
+            active_graph_id=request.active_graph_id,
+            fail_fast=request.fail_fast,
+        )
         # Convert tuples to lists for JSON serialisation
         serialisable = {
             node_id: {port: list(shape) for port, shape in ports.items()}
             for node_id, ports in node_shapes.items()
         }
-        resp = {"ok": True, "node_shapes": serialisable, "node_params": node_params}
+        resp = {"ok": True, "node_shapes": serialisable, "node_params": node_params, "errors": []}
         print_payloads(request, resp)
         return resp
     except ShapeError as e:
+        all_errs = getattr(e, "errors", None) or [e]
+        partial_shapes = getattr(e, "node_shapes", None) or {}
+        serialisable_partial = {
+            node_id: {port: list(shape) for port, shape in ports.items()}
+            for node_id, ports in partial_shapes.items()
+        }
         raise HTTPException(
             status_code=422,
             detail={
@@ -141,7 +200,22 @@ def check_shapes(request: CheckRequest):
                 "message": str(e),
                 "node_id": e.node_id,
                 "node_label": e.node_label,
+                "graph_id": e.graph_id,
+                "call_path": e.call_path,
                 "edge_ids": e.edge_ids,
+                "node_shapes": serialisable_partial,
+                "errors": [
+                    {
+                        "error": "ShapeMismatch",
+                        "message": str(err),
+                        "node_id": err.node_id,
+                        "node_label": err.node_label,
+                        "graph_id": err.graph_id,
+                        "call_path": err.call_path,
+                        "edge_ids": err.edge_ids,
+                    }
+                    for err in all_errs
+                ],
             },
         )
     except ValueError as e:
@@ -190,17 +264,56 @@ def decompile_code(request: DecompileRequest):
 
             graphs[graph_id] = arch
 
-        # Run validation pass if requested
+        # Run multi-graph shape validation pass if requested (non-blocking: returns shapes & structured warnings)
         node_shapes = None
         node_params = None
+        shape_errors: List[Dict[str, Any]] = []
         if request.validate_graph and file_stem in graphs:
             try:
-                root_ir = all_irs[candidate_root]
-                root_comp = AgentGraphCompiler(root_ir, workspace_dir=workspace_graphs, all_irs=all_irs)
-                root_arch = graphs[file_stem]
-                v_res = root_comp.validate(root_arch)
-                node_shapes = v_res.get("node_shapes")
-                node_params = v_res.get("node_params")
+                from compiler import shape_inference_multi_graph
+                model_graphs: Dict[str, GraphData] = {}
+                for gid, g_dict in graphs.items():
+                    g_nodes = [
+                        Node(id=n["id"], data=NodeData(**n["data"]), position=n.get("position"))
+                        for n in g_dict.get("nodes", [])
+                    ]
+                    g_edges = [Edge(**e) for e in g_dict.get("edges", [])]
+                    g_vars = [
+                        ArchVariableModel(**v)
+                        for v in (g_dict.get("variables") or g_dict.get("parameters") or [])
+                        if isinstance(v, dict)
+                    ]
+                    model_graphs[gid] = GraphData(
+                        name=g_dict.get("name", gid),
+                        nodes=g_nodes,
+                        edges=g_edges,
+                        variables=g_vars,
+                    )
+                ns, np = shape_inference_multi_graph(model_graphs, file_stem, scope="all", fail_fast=False)
+                node_shapes = {
+                    nid: {port: list(shape) for port, shape in ports.items()}
+                    for nid, ports in ns.items()
+                }
+                node_params = np
+            except ShapeError as se:
+                all_errs = getattr(se, "errors", None) or [se]
+                partial = getattr(se, "node_shapes", None) or {}
+                node_shapes = {
+                    nid: {port: list(shape) for port, shape in ports.items()}
+                    for nid, ports in partial.items()
+                }
+                shape_errors = [
+                    {
+                        "error": "ShapeMismatch",
+                        "message": str(err),
+                        "node_id": err.node_id,
+                        "node_label": err.node_label,
+                        "graph_id": err.graph_id,
+                        "call_path": err.call_path,
+                        "edge_ids": err.edge_ids,
+                    }
+                    for err in all_errs
+                ]
             except Exception as ve:
                 print(f"[Decompile] Shape validation warning: {ve}")
 
@@ -211,6 +324,7 @@ def decompile_code(request: DecompileRequest):
             all_irs=all_irs,
             node_shapes=node_shapes,
             node_params=node_params,
+            shape_errors=shape_errors,
         )
     except Exception as e:
         return DecompileResponse(

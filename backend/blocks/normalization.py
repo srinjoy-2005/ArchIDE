@@ -1,5 +1,5 @@
 from typing import Dict, Tuple, Any
-from .base import BaseBlock
+from .base import BaseBlock, coerce_int
 from models import BlockDef, PortDef, ParamDef
 
 class BatchNorm2DBlock(BaseBlock):
@@ -25,13 +25,14 @@ class BatchNorm2DBlock(BaseBlock):
         if not in_shape or len(in_shape) != 4:
             return {"out": ("ANY",)}
 
-        num_features = params.get("num_features", -1)
-        if num_features == -1 and len(in_shape) > 1 and in_shape[1] != "ANY":
-            num_features = in_shape[1]
+        num_features = coerce_int(params.get("num_features", -1))
+        ch = coerce_int(in_shape[1]) if len(in_shape) > 1 else "ANY"
+        if num_features == -1 and len(in_shape) > 1 and ch != "ANY":
+            num_features = ch
             params["num_features"] = num_features
 
-        if len(in_shape) > 1 and in_shape[1] != "ANY" and in_shape[1] != num_features:
-            raise ValueError(f"BatchNorm2D expected {num_features} channels, but got {in_shape[1]}")
+        if len(in_shape) > 1 and ch != "ANY" and ch != num_features:
+            raise ValueError(f"BatchNorm2D expected {num_features} channels, but got {ch}")
 
         return {"out": in_shape}
 
@@ -155,13 +156,14 @@ class BatchNorm1DBlock(BaseBlock):
         if not in_shape:
             return {"out": ("ANY",)}
 
-        num_features = params.get("num_features", -1)
-        if num_features == -1 and len(in_shape) > 1 and in_shape[1] != "ANY":
-            num_features = in_shape[1]
+        num_features = coerce_int(params.get("num_features", -1))
+        ch = coerce_int(in_shape[1]) if len(in_shape) > 1 else "ANY"
+        if num_features == -1 and len(in_shape) > 1 and ch != "ANY":
+            num_features = ch
             params["num_features"] = num_features
 
-        if len(in_shape) > 1 and in_shape[1] != "ANY" and in_shape[1] != num_features:
-            raise ValueError(f"BatchNorm1D expected {num_features} channels, but got {in_shape[1]}")
+        if len(in_shape) > 1 and ch != "ANY" and ch != num_features:
+            raise ValueError(f"BatchNorm1D expected {num_features} channels, but got {ch}")
 
         return {"out": in_shape}
 

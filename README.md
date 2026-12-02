@@ -2,6 +2,10 @@
 
 A modern, web-native visual IDE for building machine learning model architectures by dragging, dropping, and connecting blocks — automatically generating clean, idiomatic PyTorch (`nn.Module`) code.
 
+## Release plan
+
+See the [December delivery plan and team schedule](docs/release/README.md): features complete by December 20, deployment by December 31, GCP authentication and project storage, and a proposed GitHub-only reminder system. This is a planning document; reminder automation and cloud resources have not been implemented.
+
 ## 🚀 Running the Project
 
 ArchiDE requires both the Next.js frontend and the FastAPI backend to run simultaneously.

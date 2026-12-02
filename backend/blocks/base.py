@@ -7,6 +7,20 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from models import BlockDef
 
+def coerce_int(val: Any) -> Any:
+    """Coerce numeric strings (e.g. '64', '-1') or whole floats to int; leave symbols/ANY/LAZY untouched."""
+    if isinstance(val, bool) or val is None:
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+            return int(s)
+    return val
+
 def parse_int_or_tuple2d(val: Any, default: Tuple[int, int]) -> Tuple[int, int]:
     if val is None or val == "" or val == "None":
         return default

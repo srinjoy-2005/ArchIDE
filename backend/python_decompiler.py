@@ -552,11 +552,31 @@ class PyTorchASTDecompiler:
                 elif isinstance(default_val, (tuple, list)) and not arg.annotation:
                     type_hint = "shape"
 
+            if default_val is None:
+                v_low = var_name.lower()
+                if type_hint == "int":
+                    if "padding" in v_low or "pad" == v_low:
+                        fallback_default = 0
+                    elif any(k in v_low for k in ("stride", "dilation", "group", "depth", "num_layers", "repeat")):
+                        fallback_default = 1
+                    elif "kernel" in v_low:
+                        fallback_default = 3
+                    else:
+                        fallback_default = 64
+                elif type_hint == "float":
+                    fallback_default = 0.0
+                elif type_hint == "bool":
+                    fallback_default = False
+                else:
+                    fallback_default = ""
+            else:
+                fallback_default = default_val
+
             self.init_variables.append({
                 "id": f"var_{var_name}",
                 "name": var_name,
                 "type": type_hint,
-                "default": default_val if default_val is not None else 0,
+                "default": fallback_default,
                 "description": "",
                 "scope": "init_param",
             })
@@ -774,46 +794,169 @@ class PyTorchASTDecompiler:
             arg_name = arg.arg
             in_node_id = "in" if idx == 0 else f"in_{idx + 1}"
 
-            # Look ahead for first downstream layer to set a compatible input shape
+            # Look ahead for first shape-constraining downstream layer (tracing through pass-through ops)
             inferred_shape = "(1, 3, 224, 224)"
+
             def _resolve_val(v, default_val=128):
                 if isinstance(v, str) and "@var:" in v:
-                    v_name = v.split("@var:")[-1]
+                    parsed = v
                     for iv in self.init_variables:
-                        if iv.get("name") == v_name:
-                            return iv.get("default", default_val)
+                        v_name = iv.get("name", "")
+                        v_def = iv.get("default", default_val)
+                        if v_name:
+                            parsed = re.sub(fr'@var:{re.escape(v_name)}\b', str(v_def), parsed)
+                    try:
+                        if re.match(r'^[0-9+\-*/().\s]+$', parsed):
+                            val = eval(parsed, {"__builtins__": None}, {})
+                            return int(val) if isinstance(val, (int, float)) else default_val
+                    except Exception:
+                        pass
                     return default_val
-                return v if v is not None else default_val
+                if isinstance(v, (int, float)):
+                    return int(v)
+                if isinstance(v, str) and v.strip().isdigit():
+                    return int(v.strip())
+                return default_val
 
-            for node in ast.walk(func):
-                if isinstance(node, ast.Call):
-                    if any(isinstance(a, ast.Name) and a.id == arg_name for a in node.args):
-                        chain = self._extract_self_chain(node.func)
-                        if chain:
-                            b_id, _, b_params = self._resolve_chain_layer(chain)
-                            if b_id == "linear":
-                                in_feat = _resolve_val(b_params.get("in_features", 128), 128)
-                                inferred_shape = f"(1, {in_feat})"
-                                break
-                            elif b_id == "conv2d":
-                                in_ch = _resolve_val(b_params.get("in_channels", 3), 3)
-                                inferred_shape = f"(1, {in_ch}, 224, 224)"
-                                break
-                            elif b_id == "conv1d":
-                                in_ch = _resolve_val(b_params.get("in_channels", 3), 3)
-                                inferred_shape = f"(1, {in_ch}, 128)"
-                                break
-                            elif b_id == "embedding":
-                                inferred_shape = "(1, 64)"
-                                break
-                            elif b_id == "layernorm":
-                                n_shape = _resolve_val(b_params.get("normalized_shape", 512), 512)
-                                inferred_shape = f"(1, 64, {n_shape})"
-                                break
-                            elif b_id == "custom_module":
-                                d_m = _resolve_val(b_params.get("d_model", 512), 512)
-                                inferred_shape = f"(1, 64, {d_m})"
-                                break
+            # Track variable aliases that still carry the same shape as arg_name
+            tracked_vars = {arg_name}
+            passthrough_blocks = {"relu", "gelu", "silu", "sigmoid", "tanh", "softmax", "dropout"}
+            found_shape = False
+            fallback_shape: Optional[str] = None
+
+            for stmt in func.body:
+                if found_shape:
+                    break
+                # Inspect calls in statement order
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Call):
+                        if any(isinstance(a, ast.Name) and a.id in tracked_vars for a in node.args):
+                            chain = self._extract_self_chain(node.func)
+                            if chain:
+                                b_id, cm_id, b_params = self._resolve_chain_layer(chain)
+                                if b_id == "linear":
+                                    in_feat = _resolve_val(b_params.get("in_features", 128), 128)
+                                    inferred_shape = f"(1, {in_feat})"
+                                    found_shape = True
+                                    break
+                                elif b_id == "conv2d":
+                                    in_ch = _resolve_val(b_params.get("in_channels", 3), 3)
+                                    inferred_shape = f"(1, {in_ch}, 224, 224)"
+                                    found_shape = True
+                                    break
+                                elif b_id == "conv1d":
+                                    in_ch = _resolve_val(b_params.get("in_channels", 3), 3)
+                                    inferred_shape = f"(1, {in_ch}, 128)"
+                                    found_shape = True
+                                    break
+                                elif b_id == "embedding":
+                                    inferred_shape = "(1, 64)"
+                                    found_shape = True
+                                    break
+                                elif b_id == "layernorm":
+                                    n_shape = _resolve_val(b_params.get("normalized_shape", 512), 512)
+                                    inferred_shape = f"(1, 64, {n_shape})"
+                                    found_shape = True
+                                    break
+                                elif b_id == "batchnorm2d":
+                                    n_feat = _resolve_val(b_params.get("num_features", 3), 3)
+                                    inferred_shape = f"(1, {n_feat}, 224, 224)"
+                                    found_shape = True
+                                    break
+                                elif b_id == "batchnorm1d":
+                                    n_feat = _resolve_val(b_params.get("num_features", 64), 64)
+                                    inferred_shape = f"(1, {n_feat}, 128)"
+                                    found_shape = True
+                                    break
+                                elif b_id == "custom_module":
+                                    # 1. Inherit input shape from already-decompiled submodule IR if available
+                                    chain_key = ".".join(str(c) for c in chain) if isinstance(chain, list) else str(chain)
+                                    inst = self.layer_instances.get(chain_key) or (self.layer_instances.get(chain[0]) if isinstance(chain, list) and chain else None)
+                                    resolved_cm = cm_id or ""
+                                    if not resolved_cm and isinstance(inst, dict):
+                                        resolved_cm = inst.get("custom_module_id", "") or inst.get("class_name", "")
+                                    cm_stem = str(resolved_cm).replace("modules/", "").replace(".arch", "").lower()
+                                    sub_ir = self.all_irs.get(cm_stem)
+                                    if not sub_ir and cm_stem:
+                                        for k_ir, v_ir in self.all_irs.items():
+                                            if k_ir.lower() == cm_stem or str(v_ir.get("name", "")).lower() == cm_stem:
+                                                sub_ir = v_ir
+                                                break
+                                    if sub_ir and isinstance(sub_ir.get("nodes"), dict):
+                                        sub_in = sub_ir["nodes"].get("in")
+                                        if sub_in and isinstance(sub_in.get("params"), dict) and sub_in["params"].get("shape"):
+                                            inferred_shape = str(sub_in["params"]["shape"])
+                                            found_shape = True
+                                            break
+
+                                    # 2. Inspect nn.Sequential's first child layer (param_0) if present
+                                    first_seq_layer = str(b_params.get("param_0", ""))
+                                    if first_seq_layer:
+                                        def _extract_first_arg(expr_str: str, fallback: int) -> int:
+                                            m = re.search(r"\(\s*([^,)\s]+)", expr_str)
+                                            if not m:
+                                                return fallback
+                                            raw_arg = m.group(1).strip()
+                                            if raw_arg.startswith("self."):
+                                                raw_arg = f"@var:{raw_arg[5:]}"
+                                            return _resolve_val(raw_arg, fallback)
+
+                                        if "Conv2d(" in first_seq_layer or "BatchNorm2d(" in first_seq_layer:
+                                            in_ch = _extract_first_arg(first_seq_layer, 3)
+                                            inferred_shape = f"(1, {in_ch}, 224, 224)"
+                                            found_shape = True
+                                            break
+                                        elif "Conv1d(" in first_seq_layer or "BatchNorm1d(" in first_seq_layer:
+                                            in_ch = _extract_first_arg(first_seq_layer, 3)
+                                            inferred_shape = f"(1, {in_ch}, 128)"
+                                            found_shape = True
+                                            break
+                                        elif "Linear(" in first_seq_layer:
+                                            in_feat = _extract_first_arg(first_seq_layer, 128)
+                                            inferred_shape = f"(1, {in_feat})"
+                                            found_shape = True
+                                            break
+                                        elif "LayerNorm(" in first_seq_layer:
+                                            n_shape = _extract_first_arg(first_seq_layer, 512)
+                                            inferred_shape = f"(1, 64, {n_shape})"
+                                            found_shape = True
+                                            break
+
+                                    # 3. Check if custom module explicitly declares image channels (in_channels)
+                                    if "in_channels" in b_params:
+                                        in_ch = _resolve_val(b_params.get("in_channels", 3), 3)
+                                        inferred_shape = f"(1, {in_ch}, 224, 224)"
+                                        found_shape = True
+                                        break
+
+                                    # 4. Otherwise record a low-priority sequence fallback and keep scanning
+                                    #    so concrete downstream layers (e.g. self.conv1(x)) take precedence.
+                                    d_m = _resolve_val(b_params.get("d_model", b_params.get("in_features", b_params.get("embed_dim", 512))), 512)
+                                    if fallback_shape is None:
+                                        fallback_shape = f"(1, 64, {d_m})"
+                                elif b_id in passthrough_blocks:
+                                    # Track LHS variable if this is an assignment
+                                    if isinstance(stmt, ast.Assign):
+                                        for t in stmt.targets:
+                                            if isinstance(t, ast.Name):
+                                                tracked_vars.add(t.id)
+                # Also propagate simple alias assignments like `h = x` or `x = x + y`
+                if isinstance(stmt, ast.Assign):
+                    val = stmt.value
+                    if isinstance(val, ast.Name) and val.id in tracked_vars:
+                        for t in stmt.targets:
+                            if isinstance(t, ast.Name):
+                                tracked_vars.add(t.id)
+                    elif isinstance(val, ast.BinOp) and (
+                        (isinstance(val.left, ast.Name) and val.left.id in tracked_vars)
+                        or (isinstance(val.right, ast.Name) and val.right.id in tracked_vars)
+                    ):
+                        for t in stmt.targets:
+                            if isinstance(t, ast.Name):
+                                tracked_vars.add(t.id)
+
+            if not found_shape and fallback_shape is not None:
+                inferred_shape = fallback_shape
 
             self.nodes[in_node_id] = {
                 "block": "input",

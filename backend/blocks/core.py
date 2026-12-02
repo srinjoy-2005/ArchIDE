@@ -1,6 +1,6 @@
 import math
 from typing import Dict, Tuple, Any
-from .base import BaseBlock, parse_int_or_tuple2d
+from .base import BaseBlock, parse_int_or_tuple2d, coerce_int
 from models import BlockDef, PortDef, ParamDef
 
 
@@ -106,17 +106,18 @@ class LinearBlock(BaseBlock):
 
         # nn.Linear operates on the last dimension only: (*, H_in) -> (*, H_out).
         # It natively supports any number of leading dimensions, so no shape guard is needed.
-        in_features = params.get("in_features", 128)
+        in_features = coerce_int(params.get("in_features", 128))
+        last_dim = coerce_int(in_shape[-1]) if len(in_shape) > 0 else "ANY"
 
         if in_features != -1 and in_features != "LAZY" and isinstance(in_features, int) and in_features <= 0:
             raise ValueError(f"Linear: in_features must be greater than 0, got {in_features}")
 
         # Auto-infer in_features if set to -1
-        if in_features == -1 and len(in_shape) > 0 and in_shape[-1] != "ANY":
-            in_features = in_shape[-1]
+        if in_features == -1 and len(in_shape) > 0 and last_dim != "ANY":
+            in_features = last_dim
             params["in_features"] = in_features
 
-        out_features = params.get("out_features", 64)
+        out_features = coerce_int(params.get("out_features", 64))
         if isinstance(out_features, int) and out_features <= 0:
             raise ValueError(f"Linear: out_features must be greater than 0, got {out_features}")
 
@@ -124,15 +125,15 @@ class LinearBlock(BaseBlock):
             in_features != "LAZY"
             and not (isinstance(in_features, str) and in_features.startswith("@var:"))
             and len(in_shape) > 0
-            and in_shape[-1] != "ANY"
-            and in_shape[-1] != in_features
+            and last_dim != "ANY"
+            and last_dim != in_features
         ):
             raise ValueError(
                 f"Linear: expected in_features={in_features}, "
-                f"but input last dim is {in_shape[-1]}."
+                f"but input last dim is {last_dim}."
             )
 
-        out_shape = list(in_shape)
+        out_shape = [coerce_int(d) for d in in_shape]
         if len(out_shape) > 0:
             out_shape[-1] = out_features
         else:
@@ -197,8 +198,8 @@ class Conv2DBlock(BaseBlock):
                 f"but received {len(in_shape)}D tensor with shape {in_shape}."
             )
 
-        B, C, H, W = in_shape
-        in_channels = params.get("in_channels", 3)
+        B, C, H, W = (coerce_int(d) for d in in_shape)
+        in_channels = coerce_int(params.get("in_channels", 3))
         
         # Auto-infer in_channels if set to -1
         if in_channels == -1 and C != "ANY":
@@ -407,8 +408,8 @@ class Conv1DBlock(BaseBlock):
                 f"but received {len(in_shape)}D tensor with shape {in_shape}."
             )
 
-        B, C, L = in_shape
-        in_channels = params.get("in_channels", 3)
+        B, C, L = (coerce_int(d) for d in in_shape)
+        in_channels = coerce_int(params.get("in_channels", 3))
 
         if in_channels == -1 and C != "ANY":
             in_channels = C

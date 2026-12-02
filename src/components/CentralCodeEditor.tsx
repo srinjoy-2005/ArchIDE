@@ -26,12 +26,42 @@ import {
 import { useEditorStore, useVFSStore } from '../lib/store';
 import { API_BASE } from '../lib/constants';
 
+// Bounded per-file undo/redo history (constant cap per file to bound memory)
+const MAX_HISTORY_PER_FILE = 50;
+interface FileHistory {
+  past: string[];
+  future: string[];
+}
+const fileHistoryMap = new Map<string, FileHistory>();
+
+function getFileHistory(fileId: string): FileHistory {
+  let entry = fileHistoryMap.get(fileId);
+  if (!entry) {
+    entry = { past: [], future: [] };
+    fileHistoryMap.set(fileId, entry);
+  }
+  return entry;
+}
+
+function pushHistorySnapshot(fileId: string, previousContent: string) {
+  const hist = getFileHistory(fileId);
+  if (hist.past.length > 0 && hist.past[hist.past.length - 1] === previousContent) {
+    return;
+  }
+  hist.past.push(previousContent);
+  if (hist.past.length > MAX_HISTORY_PER_FILE) {
+    hist.past.shift();
+  }
+  hist.future = [];
+}
+
 export function CentralCodeEditor() {
   const generatedCode = useEditorStore((s) => s.generatedCode);
+  const setNodeShapes = useEditorStore((s) => s.setNodeShapes);
+  const setNodeErrors = useEditorStore((s) => s.setNodeErrors);
+  const setShapeErrorNodeId = useEditorStore((s) => s.setShapeErrorNodeId);
   const activeFileId = useVFSStore((s) => s.activeFileId);
   const files = useVFSStore((s) => s.files);
-  const folders = useVFSStore((s) => s.folders);
-  const graphsFolderId = useVFSStore((s) => s.graphsFolderId);
   const updateFileCode = useVFSStore((s) => s.updateFileCode);
   const overwriteFilesFromVFS = useVFSStore((s) => s.overwriteFilesFromVFS);
   const switchFile = useVFSStore((s) => s.switchFile);
@@ -41,7 +71,7 @@ export function CentralCodeEditor() {
   const [copied, setCopied] = useState(false);
   const [isDecompiling, setIsDecompiling] = useState(false);
   const [decompileStatus, setDecompileStatus] = useState<{
-    type: 'idle' | 'success' | 'error';
+    type: 'idle' | 'success' | 'warning' | 'error';
     message?: string;
     targetGraphId?: string;
   }>({ type: 'idle' });
@@ -68,16 +98,53 @@ export function CentralCodeEditor() {
 
   const handleCodeChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const newCode = e.target.value;
-    setCode(newCode);
     if (activeFileId) {
+      pushHistorySnapshot(activeFileId, code);
       updateFileCode(activeFileId, newCode);
     }
+    setCode(newCode);
     if (decompileStatus.type !== 'idle') {
       setDecompileStatus({ type: 'idle' });
     }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const modKey = e.ctrlKey || e.metaKey;
+
+    // Undo: Ctrl+Z / Cmd+Z
+    if (modKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      if (!activeFileId) return;
+      const hist = getFileHistory(activeFileId);
+      if (hist.past.length > 0) {
+        e.preventDefault();
+        const prev = hist.past.pop()!;
+        hist.future.push(code);
+        if (hist.future.length > MAX_HISTORY_PER_FILE) {
+          hist.future.shift();
+        }
+        setCode(prev);
+        updateFileCode(activeFileId, prev);
+      }
+      return;
+    }
+
+    // Redo: Ctrl+Shift+Z / Cmd+Shift+Z / Ctrl+Y
+    if (modKey && ((e.shiftKey && e.key.toLowerCase() === 'z') || (!e.shiftKey && e.key.toLowerCase() === 'y'))) {
+      if (!activeFileId) return;
+      const hist = getFileHistory(activeFileId);
+      if (hist.future.length > 0) {
+        e.preventDefault();
+        const next = hist.future.pop()!;
+        hist.past.push(code);
+        if (hist.past.length > MAX_HISTORY_PER_FILE) {
+          hist.past.shift();
+        }
+        setCode(next);
+        updateFileCode(activeFileId, next);
+      }
+      return;
+    }
+
     // Tab key inserts 4 spaces
     if (e.key === 'Tab') {
       e.preventDefault();
@@ -86,16 +153,17 @@ export function CentralCodeEditor() {
       const end = target.selectionEnd;
       const val = target.value;
       const updated = val.substring(0, start) + '    ' + val.substring(end);
-      setCode(updated);
       if (activeFileId) {
+        pushHistorySnapshot(activeFileId, val);
         updateFileCode(activeFileId, updated);
       }
+      setCode(updated);
       setTimeout(() => {
         target.selectionStart = target.selectionEnd = start + 4;
       }, 0);
     }
     // Ctrl+Enter or Cmd+Enter triggers decompile to graph
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if (modKey && e.key === 'Enter') {
       e.preventDefault();
       handleDecompile();
     }
@@ -151,24 +219,60 @@ export function CentralCodeEditor() {
       const data = await response.json();
 
       if (data.success && data.graphs) {
-        // Sync decompiled graphs into VFS store
+        // Sync decompiled graphs into VFS store (never overwrites user's Python code)
         overwriteFilesFromVFS(data.graphs);
+
+        // Hydrate inferred shapes and any shape validation errors into editorStore
+        setNodeShapes(data.node_shapes ?? {});
+        const shapeErrors: any[] = Array.isArray(data.shape_errors) ? data.shape_errors : [];
+        if (shapeErrors.length > 0) {
+          const errMap: Record<string, string> = {};
+          for (const err of shapeErrors) {
+            if (err?.node_id) {
+              errMap[err.node_id] = err.message || 'Shape mismatch';
+            }
+            if (Array.isArray(err?.call_path)) {
+              for (const step of err.call_path) {
+                if (step?.node_id && !errMap[step.node_id]) {
+                  const targetDesc = err.node_label ? `"${err.node_label}"` : (err.node_id || 'node');
+                  errMap[step.node_id] = `In submodule (${targetDesc}): ${err.message || 'Shape mismatch'}`;
+                }
+              }
+            }
+          }
+          setShapeErrorNodeId(shapeErrors[0]?.node_id || null);
+          setNodeErrors(errMap);
+        } else {
+          setShapeErrorNodeId(null);
+          setNodeErrors({});
+        }
 
         const graphKeys = Object.keys(data.graphs);
         const targetGraphKey = data.main_graph_id || fileStem;
 
-        // Locate corresponding graph file in VFS to allow quick jump
-        const targetGraphFile = files.find(
+        // Locate corresponding graph file in VFS (read fresh store state after overwriteFilesFromVFS)
+        const updatedFiles = useVFSStore.getState().files;
+        const targetGraphFile = updatedFiles.find(
           (f) =>
             (f.name === `${targetGraphKey}.arch` || f.name === `${fileStem}.arch` || f.id === targetGraphKey) &&
             f.fileType !== 'code'
         );
 
-        setDecompileStatus({
-          type: 'success',
-          message: `Decompiled ${graphKeys.length} model class${graphKeys.length > 1 ? 'es' : ''} using PyTorch AST Decompiler!`,
-          targetGraphId: targetGraphFile?.id,
-        });
+        if (shapeErrors.length > 0) {
+          const firstMsg = shapeErrors[0]?.message || 'Shape mismatch detected';
+          const extra = shapeErrors.length > 1 ? ` (+${shapeErrors.length - 1} more)` : '';
+          setDecompileStatus({
+            type: 'warning',
+            message: `Decompiled ${graphKeys.length} class${graphKeys.length > 1 ? 'es' : ''}, but shape validation flagged: ${firstMsg}${extra}`,
+            targetGraphId: targetGraphFile?.id,
+          });
+        } else {
+          setDecompileStatus({
+            type: 'success',
+            message: `Decompiled & validated ${graphKeys.length} model class${graphKeys.length > 1 ? 'es' : ''} using PyTorch AST Decompiler!`,
+            targetGraphId: targetGraphFile?.id,
+          });
+        }
       } else {
         setDecompileStatus({
           type: 'error',
@@ -288,6 +392,23 @@ export function CentralCodeEditor() {
               className="flex items-center gap-1 text-[11px] bg-[#1a402b] hover:bg-[#235338] px-2.5 py-0.5 rounded text-[#e0e0e0] font-medium transition-colors"
             >
               Open Graph Tab <ArrowRight className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {decompileStatus.type === 'warning' && (
+        <div className="flex items-center justify-between gap-3 px-4 py-2 bg-[#2b210e] border-b border-[#5c4316] text-[#fbbf24] text-[12px]">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 flex-shrink-0 text-[#f59e0b]" />
+            <span className="truncate" title={decompileStatus.message}>{decompileStatus.message}</span>
+          </div>
+          {decompileStatus.targetGraphId && (
+            <button
+              onClick={() => switchFile(decompileStatus.targetGraphId!)}
+              className="flex items-center gap-1 text-[11px] bg-[#453110] hover:bg-[#5c4215] px-2.5 py-0.5 rounded text-[#fde68a] font-medium transition-colors shrink-0"
+            >
+              Inspect in Graph <ArrowRight className="w-3 h-3" />
             </button>
           )}
         </div>

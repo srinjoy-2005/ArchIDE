@@ -30,6 +30,7 @@ export function Header() {
   const edges = useEdges();
   const setGeneratedCode  = useEditorStore((s) => s.setGeneratedCode);
   const setShapeErrorNodeId = useEditorStore((s) => s.setShapeErrorNodeId);
+  const setNodeErrors     = useEditorStore((s) => s.setNodeErrors);
   const setNodeShapes     = useEditorStore((s) => s.setNodeShapes);
 
   const folders           = useVFSStore((s) => s.folders);
@@ -47,16 +48,16 @@ export function Header() {
   const [checkStatus,  setCheckStatus]  = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
   const [checkMsg,     setCheckMsg]     = useState('');
 
-  // Save State path — persisted in localStorage
+  // Save State path — session-only (persists on refresh/reload, not on new tab opens)
   const [savePath, setSavePath] = useState<string>(() =>
-    (typeof window !== 'undefined' && localStorage.getItem('archide_save_path')) || 'workspace'
+    (typeof window !== 'undefined' && sessionStorage.getItem('archide_save_path')) || 'workspace'
   );
   const [savePathEditing, setSavePathEditing] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'ok' | 'error'>('idle');
 
-  // Load State path — persisted in localStorage
+  // Load State path — session-only (persists on refresh/reload, not on new tab opens)
   const [loadPath, setLoadPath] = useState<string>(() =>
-    (typeof window !== 'undefined' && localStorage.getItem('archide_load_path')) || 'workspace'
+    (typeof window !== 'undefined' && sessionStorage.getItem('archide_load_path')) || 'workspace'
   );
   const [loadPathEditing, setLoadPathEditing] = useState(false);
   const [loadStatus, setLoadStatus] = useState<'idle' | 'loading' | 'ok' | 'error'>('idle');
@@ -138,6 +139,13 @@ export function Header() {
         setNodes(updatedActive.nodes || []);
         setEdges(updatedActive.edges || []);
       }
+
+      // Enable session-scoped disk sync for the loaded directory
+      setSavePath(loadPath);
+      if (typeof window !== 'undefined') {
+        sessionStorage.setItem('archide_save_path', loadPath);
+      }
+      setIsSaving(true);
 
       setLoadStatus('ok');
       setTimeout(() => setLoadStatus('idle'), 2500);
@@ -225,9 +233,33 @@ export function Header() {
     }
   };
 
+  /** Extract per-node error map (including parent submodule call_path nodes) from 422 ShapeMismatch detail */
+  const applyShapeMismatchDetail = (detail: any) => {
+    const errList: any[] = Array.isArray(detail?.errors) && detail.errors.length > 0
+      ? detail.errors
+      : [detail];
+    const errMap: Record<string, string> = {};
+    for (const err of errList) {
+      if (err?.node_id) {
+        errMap[err.node_id] = err.message || 'Shape mismatch';
+      }
+      if (Array.isArray(err?.call_path)) {
+        for (const step of err.call_path) {
+          if (step?.node_id && !errMap[step.node_id]) {
+            const targetDesc = err.node_label ? `"${err.node_label}"` : (err.node_id || 'node');
+            errMap[step.node_id] = `In submodule (${targetDesc}): ${err.message || 'Shape mismatch'}`;
+          }
+        }
+      }
+    }
+    setShapeErrorNodeId(detail?.node_id || null);
+    setNodeErrors(errMap);
+  };
+
   const handleExport = async () => {
     setCompiling(true);
     setShapeErrorNodeId(null);
+    setNodeErrors({});
     setCheckMsg('');
     setGeneratedCode('# Compiling via Python Backend Engine...');
     try {
@@ -269,7 +301,11 @@ export function Header() {
       const response = await fetch(`${API_BASE}/api/compile`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          write_to_disk: isSaving,
+          output_dir: isSaving ? savePath : undefined,
+        }),
       });
       const data = await response.json();
       broadcastPayload('/api/compile', payload, data);
@@ -279,6 +315,7 @@ export function Header() {
         setCheckMsg('Compatible ✓');
         setGeneratedCode('# Compiled successfully. Check the python/ folder.');
         setShapeErrorNodeId(null);
+        setNodeErrors({});
         handleCompiledFiles(data.files || {});
         
         setNodeShapes(data.node_shapes ?? {});
@@ -303,28 +340,35 @@ export function Header() {
         );
       } else {
         setCheckStatus('error');
-        // Clear all previous inferred shapes/params on error
-        setNodeShapes({});
+        const partialShapes = data.detail?.node_shapes ?? {};
+        setNodeShapes(partialShapes);
         setNodes((nds) =>
           nds.map((n) => {
+            const shapes = partialShapes[n.id];
             const updatedValues = { ...(n.data.paramValues as any) };
             delete updatedValues['output_shape'];
             delete updatedValues['input_shape'];
             return {
               ...n,
-              data: { ...n.data, paramValues: updatedValues, inferredShapes: undefined, inferredParams: undefined },
+              data: { ...n.data, paramValues: updatedValues, inferredShapes: shapes, inferredParams: undefined },
             };
           })
         );
 
         if (data.detail?.error === 'ShapeMismatch') {
-          setShapeErrorNodeId(data.detail.node_id);
-          const msg = `# ❌ Shape Mismatch at "${data.detail.node_label}":\n# ${data.detail.message}`;
-          setGeneratedCode(msg);
-          setCheckMsg(data.detail.message);
+          applyShapeMismatchDetail(data.detail);
+          const errList: any[] = Array.isArray(data.detail.errors) && data.detail.errors.length > 0
+            ? data.detail.errors
+            : [data.detail];
+          const msgLines = errList.map(
+            (e: any) => `# ❌ Shape Mismatch at "${e.node_label || e.node_id}"${e.graph_id ? ` (${e.graph_id})` : ''}:\n# ${e.message}`
+          );
+          setGeneratedCode(msgLines.join('\n\n'));
+          const extra = errList.length > 1 ? ` (+${errList.length - 1} more)` : '';
+          setCheckMsg(`${data.detail.message}${extra}`);
         } else {
           setGeneratedCode(`# ❌ Compiler Error:\n# ${JSON.stringify(data.detail)}`);
-          setCheckMsg('Compiler Error');
+          setCheckMsg(typeof data.detail === 'string' ? data.detail : 'Compiler Error');
         }
       }
     } catch (err: any) {
@@ -353,6 +397,7 @@ export function Header() {
     setCheckStatus('checking');
     setCheckMsg('');
     setShapeErrorNodeId(null);
+    setNodeErrors({});
     try {
       const payload = buildPayload();
       const response = await fetch(`${API_BASE}/api/check`, {
@@ -366,6 +411,7 @@ export function Header() {
       if (response.ok) {
         setCheckStatus('ok');
         setCheckMsg('Compatible ✓');
+        setNodeErrors({});
         setNodeShapes(data.node_shapes ?? {});
         // Back-fill inferred shapes and auto-resolved params onto each node
         setNodes((nds) =>
@@ -389,22 +435,27 @@ export function Header() {
         );
       } else {
         setCheckStatus('error');
-        // Clear all previous inferred shapes/params on error
-        setNodeShapes({});
+        const partialShapes = data.detail?.node_shapes ?? {};
+        setNodeShapes(partialShapes);
         setNodes((nds) =>
           nds.map((n) => {
+            const shapes = partialShapes[n.id];
             const updatedValues = { ...(n.data.paramValues as any) };
             delete updatedValues['output_shape'];
             delete updatedValues['input_shape'];
             return {
               ...n,
-              data: { ...n.data, paramValues: updatedValues, inferredShapes: undefined, inferredParams: undefined },
+              data: { ...n.data, paramValues: updatedValues, inferredShapes: shapes, inferredParams: undefined },
             };
           })
         );
         if (data.detail?.error === 'ShapeMismatch') {
-          setShapeErrorNodeId(data.detail.node_id);
-          setCheckMsg(data.detail.message);
+          applyShapeMismatchDetail(data.detail);
+          const errList: any[] = Array.isArray(data.detail.errors) && data.detail.errors.length > 0
+            ? data.detail.errors
+            : [data.detail];
+          const extra = errList.length > 1 ? ` (+${errList.length - 1} more)` : '';
+          setCheckMsg(`${data.detail.message}${extra}`);
         } else {
           const errMsg = typeof data.detail === 'string' ? data.detail : data.detail?.message;
           setCheckMsg(errMsg || 'Shape mismatch detected.');
@@ -512,7 +563,7 @@ export function Header() {
               value={savePath}
               onChange={(e) => {
                 setSavePath(e.target.value);
-                localStorage.setItem('archide_save_path', e.target.value);
+                sessionStorage.setItem('archide_save_path', e.target.value);
               }}
               onBlur={() => setSavePathEditing(false)}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') setSavePathEditing(false); }}
@@ -559,7 +610,7 @@ export function Header() {
               value={loadPath}
               onChange={(e) => {
                 setLoadPath(e.target.value);
-                localStorage.setItem('archide_load_path', e.target.value);
+                sessionStorage.setItem('archide_load_path', e.target.value);
               }}
               onBlur={() => setLoadPathEditing(false)}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') setLoadPathEditing(false); }}

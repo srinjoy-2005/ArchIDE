@@ -1,0 +1,98 @@
+{
+  "name": "main",
+  "nodes": [
+    {
+      "id": "in",
+      "type": "custom",
+      "position": {
+        "x": 0,
+        "y": 100
+      },
+      "data": {
+        "block_id": "input",
+        "label": "Input",
+        "paramValues": {
+          "shape": "(4, 3)"
+        },
+        "custom_module_id": "",
+        "inputs": [],
+        "outputs": [
+          {
+            "id": "out",
+            "name": "out",
+            "type": "tensor"
+          }
+        ],
+        "params": []
+      }
+    },
+    {
+      "id": "sub",
+      "type": "custom",
+      "position": {
+        "x": 300,
+        "y": 100
+      },
+      "data": {
+        "block_id": "custom_module",
+        "label": "BadBlock",
+        "paramValues": {},
+        "custom_module_id": "modules/badblock",
+        "inputs": [
+          {
+            "id": "in",
+            "name": "in",
+            "type": "tensor"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "out",
+            "name": "out",
+            "type": "tensor"
+          }
+        ],
+        "params": []
+      }
+    },
+    {
+      "id": "out",
+      "type": "custom",
+      "position": {
+        "x": 600,
+        "y": 100
+      },
+      "data": {
+        "block_id": "output",
+        "label": "Output",
+        "paramValues": {},
+        "custom_module_id": "",
+        "inputs": [
+          {
+            "id": "in",
+            "name": "in",
+            "type": "tensor"
+          }
+        ],
+        "outputs": [],
+        "params": []
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "m1",
+      "source": "in",
+      "sourceHandle": "out",
+      "target": "sub",
+      "targetHandle": "in"
+    },
+    {
+      "id": "m2",
+      "source": "sub",
+      "sourceHandle": "out",
+      "target": "out",
+      "targetHandle": "in"
+    }
+  ]
+}
