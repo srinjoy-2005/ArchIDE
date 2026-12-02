@@ -1,12 +1,12 @@
 from .base import BaseBlock
-from .core import InputBlock, OutputBlock, LinearBlock, Conv2DBlock
-from .activations import ReLUBlock, SoftmaxBlock, SigmoidBlock, TanhBlock
+from .core import InputBlock, OutputBlock, LinearBlock, Conv1DBlock, Conv2DBlock, EmbeddingBlock, ShapeExtractorBlock
+from .activations import ReLUBlock, SoftmaxBlock, SigmoidBlock, TanhBlock, GELUBlock, SiLUBlock
 from .tensor_ops import (
     AddBlock, SubBlock, MulBlock, DivBlock, PowBlock, 
-    MatMulBlock, UnsqueezeBlock, CatBlock, SplitBlock
+    MatMulBlock, UnsqueezeBlock, CatBlock, SplitBlock, TransposeBlock
 )
 from .pooling import MaxPool2DBlock, AvgPool2DBlock, AdaptiveAvgPool2DBlock
-from .normalization import BatchNorm2DBlock, LayerNormBlock, DropoutBlock
+from .normalization import BatchNorm1DBlock, BatchNorm2DBlock, LayerNormBlock, DropoutBlock
 from .shape import FlattenBlock, ReshapeBlock
 from .trig import SinBlock, CosBlock
 from .generators import ArangeBlock
@@ -18,14 +18,20 @@ _BLOCK_INSTANCES = [
     InputBlock(),
     OutputBlock(),
     LinearBlock(),
+    Conv1DBlock(),
     Conv2DBlock(),
+    EmbeddingBlock(),
+    ShapeExtractorBlock(),
     ReLUBlock(),
+    GELUBlock(),
+    SiLUBlock(),
     SoftmaxBlock(),
     SigmoidBlock(),
     TanhBlock(),
     MaxPool2DBlock(),
     AvgPool2DBlock(),
     AdaptiveAvgPool2DBlock(),
+    BatchNorm1DBlock(),
     BatchNorm2DBlock(),
     LayerNormBlock(),
     DropoutBlock(),
@@ -42,7 +48,8 @@ _BLOCK_INSTANCES = [
     MatMulBlock(),
     UnsqueezeBlock(),
     CatBlock(),
-    ArangeBlock()
+    ArangeBlock(),
+    TransposeBlock()
 ]
 
 # Create a mapping for O(1) lookups

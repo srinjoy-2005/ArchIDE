@@ -31,6 +31,9 @@ MANIFEST
 *.manifest
 *.spec
 
+#macOS
+.DS_Store
+
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
@@ -149,8 +152,10 @@ activemq-data/
 # Environments
 .env
 .envrc
+.venv
 .venv/
 env/
+venv
 venv/
 ENV/
 env.bak/
@@ -213,6 +218,8 @@ node_modules/
 .next/
 out/
 build/
+*.tsbuildinfo
+tsconfig.tsbuildinfo
 .env.local
 .env.development.local
 .env.test.local
@@ -239,4 +246,9 @@ ml_forge-main
 ParentProject/
 division_of_labor.md
 
-walkthroughs/
+walkthroughs/workspace/graphs/
+workspace
+shenanigans/
+.temp_graphs_backup/
+temp_graphs_backup/
+
