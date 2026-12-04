@@ -10,13 +10,13 @@ ArchiDE provides a bidirectional bridge between pure PyTorch source code (`.py`)
 
 ```mermaid
 flowchart LR
-    PY["PyTorch Source (.py)\nworkspace/python/"] -->|"AST Decompiler\n(python_decompiler.py)"| IR["Agentic IR (.ir.json)\nworkspace/ir/"]
-    IR -->|"Agent Graph Compiler\n(agent_compiler.py)"| ARCH["Visual Graph (.arch)\nworkspace/graphs/"]
-    ARCH -->|"Code Generator\n(compiler.py)"| CODE["Compiled PyTorch (.py)\n(npm run compile:py)"]
+    PY["PyTorch Source (.py)<br/>Workspace Root"] -->|"AST Decompiler<br/>(python_decompiler.py)"| IR["Agentic IR (.ir.json)<br/>workspace/ir/"]
+    IR -->|"Agent Graph Compiler<br/>(agent_compiler.py)"| ARCH["Visual Graph (.arch)<br/>graphs/<rel_path>.arch"]
+    ARCH -->|"Code Generator<br/>(compiler.py)"| CODE["Preview Tab or<br/>Synced .py Link"]
 ```
 
 ### The Two Core Invariants:
-1. **Source Immutability**: Running `npm run decompile:py` and `npm run compile:arch` will **never** alter or overwrite your source `.py` files.
+1. **Source Protection by Default**: In the IDE, decompiling any `.py` file via `POST /api/decompile` mirrors it under `<graphs_dir>/` and creates a `[[links]]` entry in `archide.toml` with `sync = false` (`🔒 Protected`). Original `.py` source files are never overwritten unless the user explicitly enables `sync = true`, and headless CLI decompile commands never modify source `.py` files.
 2. **Deterministic Roundtrip**: Valid PyTorch architectures convert into clean, minimal `.ir.json` structures and expand into fully laid-out, shape-validated `.arch` canvas files.
 
 ---

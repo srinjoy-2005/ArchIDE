@@ -5,83 +5,124 @@
  *
  * The top application header bar. Contains:
  * - Brand logo and version badge
- * - Live graph stats (layer count, edge count)
- * - "Check Shapes" button — calls /api/check, back-fills inferred shapes onto nodes,
- *   and updates the nodeShapes store slice used by hover tooltips on edges/nodes.
- * - "Reset" button — clears the canvas with confirmation
- * - "Export PyTorch" button — calls /api/compile and writes the result to the code panel
- * - Debug button (dev only) — opens the payload inspector at /dev/payloads
- *
- * API logic (buildPayload, handleExport, handleCheck) lives here because it needs
- * direct access to both the live React Flow state (getNodes/getEdges) and the
- * multi-file Zustand store to construct the multi-graph payload.
+ * - Active workspace path indicator + "Load" directory picker modal
+ * - "Check Shapes" button (/api/check)
+ * - "Reset" button
+ * - "Compile" button (/api/compile — previews unlinked/protected graphs, updates sync=true links)
+ * - "Save" button (/api/state/save — safely writes archide.toml, graphs_dir/*.arch, sync=true .py)
  */
 
-import { useState, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useReactFlow, useNodes, useEdges } from '@xyflow/react';
 import { useEditorStore, useVFSStore } from '../lib/store';
-import { Layers, Play, RotateCcw, Bug, Save, Upload, FolderOpen } from 'lucide-react';
+import { Layers, Play, RotateCcw, Bug, Save, FolderOpen, FileCode2 } from 'lucide-react';
 import { API_BASE } from '../lib/constants';
 import { resolveFilePath, getVFSFilePath } from '../lib/utils';
+import { WorkspaceModal } from './WorkspaceModal';
 
 export function Header() {
   const { getNodes, getEdges, setNodes, setEdges } = useReactFlow();
   const nodes = useNodes();
   const edges = useEdges();
-  const setGeneratedCode  = useEditorStore((s) => s.setGeneratedCode);
+  const setGeneratedCode = useEditorStore((s) => s.setGeneratedCode);
   const setShapeErrorNodeId = useEditorStore((s) => s.setShapeErrorNodeId);
-  const setNodeErrors     = useEditorStore((s) => s.setNodeErrors);
-  const setNodeShapes     = useEditorStore((s) => s.setNodeShapes);
+  const setNodeErrors = useEditorStore((s) => s.setNodeErrors);
+  const setNodeShapes = useEditorStore((s) => s.setNodeShapes);
 
-  const folders           = useVFSStore((s) => s.folders);
+  const folders = useVFSStore((s) => s.folders);
   const handleCompiledFiles = useVFSStore((s) => s.handleCompiledFiles);
-  const files             = useVFSStore((s) => s.files);
-  const activeFileId      = useVFSStore((s) => s.activeFileId);
-  const entryFileId       = useVFSStore((s) => s.entryFileId);
-  const isSaving          = useVFSStore((s) => s.isSaving);
-  const setIsSaving       = useVFSStore((s) => s.setIsSaving);
-  const overwriteFilesFromVFS = useVFSStore((s) => s.overwriteFilesFromVFS);
+  const files = useVFSStore((s) => s.files);
+  const activeFileId = useVFSStore((s) => s.activeFileId);
+  const entryFileId = useVFSStore((s) => s.entryFileId);
+  const isSaving = useVFSStore((s) => s.isSaving);
+  const setIsSaving = useVFSStore((s) => s.setIsSaving);
   const restoreVFSFromFiles = useVFSStore((s) => s.restoreVFSFromFiles);
-  const graphsFolderId    = useVFSStore((s) => s.graphsFolderId);
+  const graphsFolderId = useVFSStore((s) => s.graphsFolderId);
+  const workspacePath = useVFSStore((s) => s.workspacePath);
+  const config = useVFSStore((s) => s.config);
+  const lastCompiledFileId = useVFSStore((s) => s.lastCompiledFileId);
+  const switchFile = useVFSStore((s) => s.switchFile);
 
-  const [compiling,    setCompiling]    = useState(false);
-  const [checkStatus,  setCheckStatus]  = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
-  const [checkMsg,     setCheckMsg]     = useState('');
-
-  // Save State path — session-only (persists on refresh/reload, not on new tab opens)
-  const [savePath, setSavePath] = useState<string>(() =>
-    (typeof window !== 'undefined' && sessionStorage.getItem('archide_save_path')) || 'workspace'
-  );
-  const [savePathEditing, setSavePathEditing] = useState(false);
+  const [compiling, setCompiling] = useState(false);
+  const [checkStatus, setCheckStatus] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
+  const [checkMsg, setCheckMsg] = useState('');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'ok' | 'error'>('idle');
-
-  // Load State path — session-only (persists on refresh/reload, not on new tab opens)
-  const [loadPath, setLoadPath] = useState<string>(() =>
-    (typeof window !== 'undefined' && sessionStorage.getItem('archide_load_path')) || 'workspace'
-  );
-  const [loadPathEditing, setLoadPathEditing] = useState(false);
   const [loadStatus, setLoadStatus] = useState<'idle' | 'loading' | 'ok' | 'error'>('idle');
+  const [pickerOpen, setPickerOpen] = useState(false);
 
-  const savePathRef = useRef<HTMLInputElement>(null);
-  const loadPathRef = useRef<HTMLInputElement>(null);
+  const didInitialLoadRef = useRef(false);
 
-  /** Save State: mirror exact browser VFS files to disk at savePath, pruning redundant files */
-  const handleSaveState = async () => {
+  /** Load workspace directory from backend and hydrate browser VFS */
+  const loadWorkspaceDir = useCallback(
+    async (targetDir: string) => {
+      setLoadStatus('loading');
+      try {
+        const res = await fetch(`${API_BASE}/api/state/load?dir=${encodeURIComponent(targetDir)}`);
+        if (!res.ok) {
+          setLoadStatus('error');
+          setTimeout(() => setLoadStatus('idle'), 3000);
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `Failed to load workspace: ${targetDir}`);
+        }
+        const data = await res.json();
+        restoreVFSFromFiles(data.files || {}, data.root || targetDir, data.config);
+
+        const updatedActive = useVFSStore.getState().files.find(
+          (f) => f.id === useVFSStore.getState().activeFileId
+        );
+        if (updatedActive && updatedActive.fileType !== 'code') {
+          setNodes(updatedActive.nodes || []);
+          setEdges(updatedActive.edges || []);
+        } else {
+          setNodes([]);
+          setEdges([]);
+        }
+
+        setShapeErrorNodeId(null);
+        setNodeErrors({});
+        setNodeShapes({});
+        setCheckStatus('idle');
+        setCheckMsg('');
+
+        setLoadStatus('ok');
+        setTimeout(() => setLoadStatus('idle'), 2000);
+      } catch (err) {
+        setLoadStatus('error');
+        setTimeout(() => setLoadStatus('idle'), 3000);
+        throw err;
+      }
+    },
+    [restoreVFSFromFiles, setNodes, setEdges, setShapeErrorNodeId, setNodeErrors, setNodeShapes]
+  );
+
+  // Sync initial Explorer with default or session-remembered workspace on mount
+  useEffect(() => {
+    if (didInitialLoadRef.current) return;
+    didInitialLoadRef.current = true;
+    const initialDir =
+      (typeof window !== 'undefined' && sessionStorage.getItem('archide_workspace_path')) ||
+      'workspace';
+    loadWorkspaceDir(initialDir).catch(() => {
+      // Silently ignore if backend is not yet running on boot
+    });
+  }, [loadWorkspaceDir]);
+
+  /** Save: safely write archide.toml, graphs_dir/*.arch, and sync=true linked .py files */
+  const handleSave = async () => {
     setSaveStatus('saving');
-    // Enable live auto-save from this point forward
     setIsSaving(true);
     try {
-      const currentFiles = useVFSStore.getState().files;
-      const currentFolders = useVFSStore.getState().folders;
+      const state = useVFSStore.getState();
       const filesMap: Record<string, any> = {};
 
-      for (const f of currentFiles) {
-        const vfsRelPath = getVFSFilePath(f, currentFolders);
+      for (const f of state.files) {
+        if (f.isPreview) continue;
+        const vfsRelPath = getVFSFilePath(f, state.folders);
         const isGraph = f.fileType !== 'code' && f.name.endsWith('.arch') && Array.isArray(f.nodes);
         if (!isGraph) {
           filesMap[vfsRelPath] = f.compiledCode || '';
         } else {
-          const isCurrentActive = f.id === activeFileId;
+          const isCurrentActive = f.id === state.activeFileId;
           const name = f.name.replace(/\.[^/.]+$/, '');
           filesMap[vfsRelPath] = {
             name,
@@ -96,7 +137,7 @@ export function Header() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          dir: savePath,
+          dir: state.workspacePath || 'workspace',
           files: filesMap,
         }),
       });
@@ -113,65 +154,21 @@ export function Header() {
     }
   };
 
-  /** Load State: read exact files from backend and mirror into browser VFS */
-  const handleLoadState = async () => {
-    setLoadStatus('loading');
-    try {
-      const res = await fetch(`${API_BASE}/api/state/load?dir=${encodeURIComponent(loadPath)}`);
-      if (!res.ok) {
-        setLoadStatus('error');
-        setTimeout(() => setLoadStatus('idle'), 3000);
-        return;
-      }
-      const data = await res.json();
-      if (data.files && Object.keys(data.files).length > 0) {
-        restoreVFSFromFiles(data.files);
-      } else {
-        if (data.graphs) overwriteFilesFromVFS(data.graphs);
-        if (data.python) handleCompiledFiles(data.python);
-      }
-
-      // Sync active graph into uncontrolled React Flow canvas
-      const updatedActive = useVFSStore.getState().files.find(
-        (f) => f.id === useVFSStore.getState().activeFileId
-      );
-      if (updatedActive && updatedActive.fileType !== 'code') {
-        setNodes(updatedActive.nodes || []);
-        setEdges(updatedActive.edges || []);
-      }
-
-      // Enable session-scoped disk sync for the loaded directory
-      setSavePath(loadPath);
-      if (typeof window !== 'undefined') {
-        sessionStorage.setItem('archide_save_path', loadPath);
-      }
-      setIsSaving(true);
-
-      setLoadStatus('ok');
-      setTimeout(() => setLoadStatus('idle'), 2500);
-    } catch {
-      setLoadStatus('error');
-      setTimeout(() => setLoadStatus('idle'), 3000);
-    }
-  };
-
   /** Build the multi-graph JSON payload for /api/compile and /api/check */
   const buildPayload = () => {
     const currentNodes = getNodes();
     const currentEdges = getEdges();
     const graphs: Record<string, any> = {};
     const file_paths: Record<string, string> = {};
-    
-    // Pass 1: Build ID to Path mapping
+
     const idToPath: Record<string, string> = {};
     for (const f of files) {
-      if (f.fileType === 'code' || !f.name.endsWith('.arch') || !Array.isArray(f.nodes)) continue;
+      if (f.isPreview || f.fileType === 'code' || !f.name.endsWith('.arch') || !Array.isArray(f.nodes)) continue;
       idToPath[f.id] = resolveFilePath(f, folders, graphsFolderId);
     }
 
-    // Pass 2: Build Graphs payload
     for (const f of files) {
-      if (f.fileType === 'code' || !f.name.endsWith('.arch') || !Array.isArray(f.nodes)) continue;
+      if (f.isPreview || f.fileType === 'code' || !f.name.endsWith('.arch') || !Array.isArray(f.nodes)) continue;
 
       const fullPath = idToPath[f.id];
       file_paths[fullPath] = fullPath;
@@ -215,9 +212,22 @@ export function Header() {
     }
 
     const entryFile = files.find((f) => f.id === entryFileId);
-    const mainGraphPath = entryFile ? resolveFilePath(entryFile, folders, graphsFolderId) : entryFileId;
+    const mainGraphPath = entryFile && entryFile.fileType !== 'code'
+      ? resolveFilePath(entryFile, folders, graphsFolderId)
+      : Object.keys(graphs)[0] || 'main';
 
-    return { main_graph_id: mainGraphPath, graphs, file_paths };
+    const activeGraphFile = files.find((f) => f.id === activeFileId && f.fileType !== 'code' && !f.isPreview);
+    const activeGraphPath = activeGraphFile ? resolveFilePath(activeGraphFile, folders, graphsFolderId) : undefined;
+
+    return {
+      main_graph_id: mainGraphPath,
+      active_graph_id: activeGraphPath,
+      graphs,
+      file_paths,
+      workspace_dir: workspacePath,
+      links: config.links,
+      modules: config.modules,
+    };
   };
 
   /** Broadcast payload to the dev tools panel (/dev/payloads) via BroadcastChannel */
@@ -233,7 +243,6 @@ export function Header() {
     }
   };
 
-  /** Extract per-node error map (including parent submodule call_path nodes) from 422 ShapeMismatch detail */
   const applyShapeMismatchDetail = (detail: any) => {
     const errList: any[] = Array.isArray(detail?.errors) && detail.errors.length > 0
       ? detail.errors
@@ -265,7 +274,6 @@ export function Header() {
     try {
       const payload = buildPayload();
 
-      // ── Guard: block compile if any param has a dangling @var: binding (null) ──
       const danglingNodes: string[] = [];
       for (const [graphId, graphData] of Object.entries(payload.graphs as any)) {
         for (const node of (graphData as any).nodes || []) {
@@ -304,7 +312,7 @@ export function Header() {
         body: JSON.stringify({
           ...payload,
           write_to_disk: isSaving,
-          output_dir: isSaving ? savePath : undefined,
+          output_dir: isSaving ? workspacePath : undefined,
         }),
       });
       const data = await response.json();
@@ -313,15 +321,23 @@ export function Header() {
       if (response.ok) {
         setCheckStatus('ok');
         setCheckMsg('Compatible ✓');
-        setGeneratedCode('# Compiled successfully. Check the python/ folder.');
+        setGeneratedCode(
+          data.files?.[payload.main_graph_id] ||
+            Object.values(data.files || {})[0] ||
+            '# Compiled successfully.'
+        );
         setShapeErrorNodeId(null);
         setNodeErrors({});
-        handleCompiledFiles(data.files || {});
-        
+        handleCompiledFiles(
+          data.files || {},
+          data.linked_files || {},
+          payload.active_graph_id || payload.main_graph_id
+        );
+
         setNodeShapes(data.node_shapes ?? {});
         setNodes((nds) =>
           nds.map((n) => {
-            const shapes    = data.node_shapes?.[n.id];
+            const shapes = data.node_shapes?.[n.id];
             const newParams = data.node_params?.[n.id];
             if (!shapes && !newParams) return n;
 
@@ -331,7 +347,7 @@ export function Header() {
               params.forEach((p: any) => {
                 if (p.section === 'shape') {
                   if (p.name === 'output_shape' && shapes['out']) updatedValues['output_shape'] = JSON.stringify(shapes['out']);
-                  if (p.name === 'input_shape'  && shapes['in'])  updatedValues['input_shape']  = JSON.stringify(shapes['in']);
+                  if (p.name === 'input_shape' && shapes['in']) updatedValues['input_shape'] = JSON.stringify(shapes['in']);
                 }
               });
             }
@@ -374,7 +390,6 @@ export function Header() {
     } catch (err: any) {
       setCheckStatus('error');
       setCheckMsg(`Cannot reach backend: ${err.message}`);
-      // Clear shapes on network error too
       setNodeShapes({});
       setNodes((nds) =>
         nds.map((n) => {
@@ -413,10 +428,9 @@ export function Header() {
         setCheckMsg('Compatible ✓');
         setNodeErrors({});
         setNodeShapes(data.node_shapes ?? {});
-        // Back-fill inferred shapes and auto-resolved params onto each node
         setNodes((nds) =>
           nds.map((n) => {
-            const shapes    = data.node_shapes?.[n.id];
+            const shapes = data.node_shapes?.[n.id];
             const newParams = data.node_params?.[n.id];
             if (!shapes && !newParams) return n;
 
@@ -426,7 +440,7 @@ export function Header() {
               params.forEach((p: any) => {
                 if (p.section === 'shape') {
                   if (p.name === 'output_shape' && shapes['out']) updatedValues['output_shape'] = JSON.stringify(shapes['out']);
-                  if (p.name === 'input_shape'  && shapes['in'])  updatedValues['input_shape']  = JSON.stringify(shapes['in']);
+                  if (p.name === 'input_shape' && shapes['in']) updatedValues['input_shape'] = JSON.stringify(shapes['in']);
                 }
               });
             }
@@ -463,7 +477,6 @@ export function Header() {
       }
     } catch (err: any) {
       setCheckStatus('error');
-      // Clear shapes on network error too
       setNodeShapes({});
       setNodes((nds) =>
         nds.map((n) => {
@@ -493,172 +506,147 @@ export function Header() {
   };
 
   const checkBtnClass = {
-    idle:     'text-[#888] hover:text-[#d4d4d4] border-[#363636] hover:border-[#505050] bg-[#252525]',
+    idle: 'text-[#888] hover:text-[#d4d4d4] border-[#363636] hover:border-[#505050] bg-[#252525]',
     checking: 'text-[#555] border-[#363636] bg-[#1e1e1e] cursor-not-allowed',
-    ok:       'text-[#4ade80] border-[#4ade80]/50 bg-[#4ade80]/10',
-    error:    'text-[#e54545] border-[#e54545]/50 bg-[#e54545]/10',
+    ok: 'text-[#4ade80] border-[#4ade80]/50 bg-[#4ade80]/10',
+    error: 'text-[#e54545] border-[#e54545]/50 bg-[#e54545]/10',
   }[checkStatus];
 
+  const workspaceShortName = workspacePath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || 'workspace';
+
   return (
-    <header
-      className="flex items-center justify-between px-4 py-0 z-20 flex-shrink-0"
-      style={{ height: 40, background: '#1e1e1e', borderBottom: '1px solid #363636' }}
-    >
-      {/* Brand */}
-      <div className="flex items-center gap-2.5">
-        <div className="w-5 h-5 rounded-sm bg-[#2d8cf0] flex items-center justify-center">
-          <Layers className="w-3 h-3 text-white" />
-        </div>
-        <span className="text-[13px] font-semibold text-[#d4d4d4] tracking-tight">ArchiDE</span>
-        <span className="text-[10px] font-mono text-[#555] border border-[#363636] px-1.5 py-px rounded-sm">PyTorch</span>
-      </div>
-
-      {/* Status + actions */}
-      <div className="flex items-center gap-2">
-        <span className="text-[11px] font-mono text-[#666]">
-          {nodes.length} layers · {edges.length} edges
-        </span>
-        <div className="w-px h-4 bg-[#363636]" />
-        {checkMsg && (
-          <span className={`text-[10px] pr-2 ${checkStatus === 'ok' ? 'text-[#4ade80]' : 'text-[#e54545]'}`}>
-            {checkMsg}
-          </span>
-        )}
-        <button
-          suppressHydrationWarning
-          onClick={handleCheck}
-          disabled={checkStatus === 'checking'}
-          className={`flex items-center gap-1.5 text-[11px] font-medium transition-colors px-2 py-1 rounded-sm border ${checkBtnClass}`}
-        >
-          {checkStatus === 'checking' ? 'Checking...' : 'Check Shapes'}
-        </button>
-        <button
-          suppressHydrationWarning
-          onClick={handleReset}
-          className="flex items-center gap-1.5 text-[11px] text-[#888] hover:text-[#e2e2e2] transition-colors px-2 py-1 rounded-sm hover:bg-[#2a2a2a] ml-1"
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          Reset
-        </button>
-        <button
-          suppressHydrationWarning
-          onClick={handleExport}
-          disabled={compiling}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors ${
-            compiling
-              ? 'bg-[#2a2a2a] text-[#888]'
-              : 'bg-[#2d8cf0] hover:bg-[#3b9cff] text-white'
-          }`}
-        >
-          {compiling ? <RotateCcw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-          {compiling ? 'Compiling...' : 'Compile'}
-        </button>
-
-        {/* Save State button + path input */}
-        <div className="relative flex items-center gap-0.5 ml-1">
-          {savePathEditing ? (
-            <input
-              ref={savePathRef}
-              autoFocus
-              value={savePath}
-              onChange={(e) => {
-                setSavePath(e.target.value);
-                sessionStorage.setItem('archide_save_path', e.target.value);
-              }}
-              onBlur={() => setSavePathEditing(false)}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') setSavePathEditing(false); }}
-              className="text-[10px] font-mono bg-[#1a1a1a] border border-[#505050] text-[#d4d4d4] rounded-sm px-1.5 py-1 w-44 outline-none"
-              placeholder="e.g. workspace or /abs/path"
-            />
-          ) : (
-            <>
-              <button
-                suppressHydrationWarning
-                onClick={handleSaveState}
-                disabled={saveStatus === 'saving'}
-                title={`Save to: ${savePath}`}
-                className={`flex items-center gap-1.5 text-[11px] transition-colors px-2 py-1.5 rounded-sm border ${
-                  saveStatus === 'ok'
-                    ? 'text-[#4ade80] border-[#4ade80]/50 bg-[#4ade80]/10'
-                    : saveStatus === 'error'
-                    ? 'text-[#e54545] border-[#e54545]/50 bg-[#e54545]/10'
-                    : saveStatus === 'saving'
-                    ? 'text-[#555] border-[#363636] bg-[#1e1e1e] cursor-not-allowed'
-                    : 'text-[#888] hover:text-[#e2e2e2] hover:bg-[#2a2a2a] border-[#3a3a3a]'
-                }`}
-              >
-                <Save className="w-3.5 h-3.5" />
-                {saveStatus === 'saving' ? 'Saving…' : saveStatus === 'ok' ? 'Saved ✓' : 'Save State'}
-              </button>
-              <button
-                onClick={() => setSavePathEditing(true)}
-                title="Edit save path"
-                className="p-1 text-[#555] hover:text-[#888] transition-colors"
-              >
-                <FolderOpen className="w-3 h-3" />
-              </button>
-            </>
-          )}
-        </div>
-
-        {/* Load State button + path input */}
-        <div className="relative flex items-center gap-0.5">
-          {loadPathEditing ? (
-            <input
-              ref={loadPathRef}
-              autoFocus
-              value={loadPath}
-              onChange={(e) => {
-                setLoadPath(e.target.value);
-                sessionStorage.setItem('archide_load_path', e.target.value);
-              }}
-              onBlur={() => setLoadPathEditing(false)}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') setLoadPathEditing(false); }}
-              className="text-[10px] font-mono bg-[#1a1a1a] border border-[#505050] text-[#d4d4d4] rounded-sm px-1.5 py-1 w-44 outline-none"
-              placeholder="e.g. workspace or /abs/path"
-            />
-          ) : (
-            <>
-              <button
-                suppressHydrationWarning
-                onClick={handleLoadState}
-                disabled={loadStatus === 'loading'}
-                title={`Load from: ${loadPath}`}
-                className={`flex items-center gap-1.5 text-[11px] transition-colors px-2 py-1.5 rounded-sm border ${
-                  loadStatus === 'ok'
-                    ? 'text-[#4ade80] border-[#4ade80]/50 bg-[#4ade80]/10'
-                    : loadStatus === 'error'
-                    ? 'text-[#e54545] border-[#e54545]/50 bg-[#e54545]/10'
-                    : loadStatus === 'loading'
-                    ? 'text-[#555] border-[#363636] bg-[#1e1e1e] cursor-not-allowed'
-                    : 'text-[#888] hover:text-[#e2e2e2] hover:bg-[#2a2a2a] border-[#3a3a3a]'
-                }`}
-              >
-                <Upload className="w-3.5 h-3.5" />
-                {loadStatus === 'loading' ? 'Loading…' : loadStatus === 'ok' ? 'Loaded ✓' : 'Load State'}
-              </button>
-              <button
-                onClick={() => setLoadPathEditing(true)}
-                title="Edit load path"
-                className="p-1 text-[#555] hover:text-[#888] transition-colors"
-              >
-                <FolderOpen className="w-3 h-3" />
-              </button>
-            </>
-          )}
-        </div>
-
-        {process.env.NODE_ENV === 'development' && (
+    <>
+      <header
+        className="flex items-center justify-between px-4 py-0 z-20 flex-shrink-0"
+        style={{ height: 40, background: '#1e1e1e', borderBottom: '1px solid #363636' }}
+      >
+        {/* Brand & Workspace Indicator */}
+        <div className="flex items-center gap-2.5">
+          <div className="w-5 h-5 rounded-sm bg-[#2d8cf0] flex items-center justify-center">
+            <Layers className="w-3 h-3 text-white" />
+          </div>
+          <span className="text-[13px] font-semibold text-[#d4d4d4] tracking-tight">ArchiDE</span>
+          <span className="text-[10px] font-mono text-[#555] border border-[#363636] px-1.5 py-px rounded-sm">PyTorch</span>
           <button
-            onClick={() => window.open('/dev/payloads', '_blank')}
-            className="flex items-center gap-1.5 text-[11px] text-[#888] hover:text-[#e2e2e2] transition-colors px-2 py-1.5 rounded-sm hover:bg-[#2a2a2a] ml-1 border border-[#3a3a3a]"
-            title="Open Dev Tools"
+            onClick={() => setPickerOpen(true)}
+            title={`Active workspace: ${workspacePath}\nClick to open another folder`}
+            className="flex items-center gap-1.5 text-[11px] font-mono text-[#aaa] hover:text-white bg-[#252525] hover:bg-[#2d2d2d] border border-[#363636] px-2 py-0.5 rounded-sm ml-1 transition-colors max-w-[200px]"
           >
-            <Bug className="w-3.5 h-3.5" />
-            Debug
+            <FolderOpen className="w-3 h-3 text-[#d4af37] shrink-0" />
+            <span className="truncate">{workspaceShortName}</span>
           </button>
-        )}
-      </div>
-    </header>
+        </div>
+
+        {/* Status + actions */}
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-mono text-[#666]">
+            {nodes.length} layers · {edges.length} edges
+          </span>
+          <div className="w-px h-4 bg-[#363636]" />
+          {checkMsg && (
+            <span className={`text-[10px] pr-1 ${checkStatus === 'ok' ? 'text-[#4ade80]' : 'text-[#e54545]'}`}>
+              {checkMsg}
+            </span>
+          )}
+          {lastCompiledFileId && (
+            <button
+              onClick={() => switchFile(lastCompiledFileId)}
+              title="Open generated Python code / preview tab"
+              className="flex items-center gap-1 text-[10.5px] text-[#38bdf8] hover:text-white bg-[#17293a] hover:bg-[#1e374f] border border-[#2d8cf0]/40 px-2 py-0.5 rounded-sm transition-colors"
+            >
+              <FileCode2 className="w-3 h-3" />
+              View Code
+            </button>
+          )}
+          <button
+            suppressHydrationWarning
+            onClick={handleCheck}
+            disabled={checkStatus === 'checking'}
+            className={`flex items-center gap-1.5 text-[11px] font-medium transition-colors px-2 py-1 rounded-sm border ${checkBtnClass}`}
+          >
+            {checkStatus === 'checking' ? 'Checking...' : 'Check Shapes'}
+          </button>
+          <button
+            suppressHydrationWarning
+            onClick={handleReset}
+            className="flex items-center gap-1.5 text-[11px] text-[#888] hover:text-[#e2e2e2] transition-colors px-2 py-1 rounded-sm hover:bg-[#2a2a2a] ml-1"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset
+          </button>
+          <button
+            suppressHydrationWarning
+            onClick={handleExport}
+            disabled={compiling}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors ${
+              compiling
+                ? 'bg-[#2a2a2a] text-[#888]'
+                : 'bg-[#2d8cf0] hover:bg-[#3b9cff] text-white'
+            }`}
+          >
+            {compiling ? <RotateCcw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+            {compiling ? 'Compiling...' : 'Compile'}
+          </button>
+
+          {/* Save button */}
+          <button
+            suppressHydrationWarning
+            onClick={handleSave}
+            disabled={saveStatus === 'saving'}
+            title={`Safely save graphs & archide.toml (plus synced .py links) to: ${workspacePath}`}
+            className={`flex items-center gap-1.5 text-[11px] transition-colors px-2.5 py-1.5 rounded-sm border ml-1 ${
+              saveStatus === 'ok'
+                ? 'text-[#4ade80] border-[#4ade80]/50 bg-[#4ade80]/10'
+                : saveStatus === 'error'
+                ? 'text-[#e54545] border-[#e54545]/50 bg-[#e54545]/10'
+                : saveStatus === 'saving'
+                ? 'text-[#555] border-[#363636] bg-[#1e1e1e] cursor-not-allowed'
+                : 'text-[#888] hover:text-[#e2e2e2] hover:bg-[#2a2a2a] border-[#3a3a3a]'
+            }`}
+          >
+            <Save className="w-3.5 h-3.5" />
+            {saveStatus === 'saving' ? 'Saving…' : saveStatus === 'ok' ? 'Saved ✓' : 'Save'}
+          </button>
+
+          {/* Load button (opens directory picker modal) */}
+          <button
+            suppressHydrationWarning
+            onClick={() => setPickerOpen(true)}
+            disabled={loadStatus === 'loading'}
+            title={`Load workspace folder (current: ${workspacePath})`}
+            className={`flex items-center gap-1.5 text-[11px] transition-colors px-2.5 py-1.5 rounded-sm border ${
+              loadStatus === 'ok'
+                ? 'text-[#4ade80] border-[#4ade80]/50 bg-[#4ade80]/10'
+                : loadStatus === 'error'
+                ? 'text-[#e54545] border-[#e54545]/50 bg-[#e54545]/10'
+                : loadStatus === 'loading'
+                ? 'text-[#555] border-[#363636] bg-[#1e1e1e] cursor-not-allowed'
+                : 'text-[#888] hover:text-[#e2e2e2] hover:bg-[#2a2a2a] border-[#3a3a3a]'
+            }`}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            {loadStatus === 'loading' ? 'Loading…' : loadStatus === 'ok' ? 'Loaded ✓' : 'Load'}
+          </button>
+
+          {process.env.NODE_ENV === 'development' && (
+            <button
+              onClick={() => window.open('/dev/payloads', '_blank')}
+              className="flex items-center gap-1.5 text-[11px] text-[#888] hover:text-[#e2e2e2] transition-colors px-2 py-1.5 rounded-sm hover:bg-[#2a2a2a] ml-1 border border-[#3a3a3a]"
+              title="Open Dev Tools"
+            >
+              <Bug className="w-3.5 h-3.5" />
+              Debug
+            </button>
+          )}
+        </div>
+      </header>
+
+      <WorkspaceModal
+        isOpen={pickerOpen}
+        currentPath={workspacePath}
+        onClose={() => setPickerOpen(false)}
+        onSelectWorkspace={loadWorkspaceDir}
+      />
+    </>
   );
 }

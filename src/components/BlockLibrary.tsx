@@ -94,6 +94,7 @@ export function BlockLibrary() {
   const entryFileId = useVFSStore((s) => s.entryFileId);
   const folders = useVFSStore((s) => s.folders);
   const graphsFolderId = useVFSStore((s) => s.graphsFolderId);
+  const config = useVFSStore((s) => s.config);
 
   // Walk parentId chain to find the root folder UID
   const getRootFolderId = (folderId: string | null): string | null => {
@@ -128,9 +129,16 @@ export function BlockLibrary() {
       .map((f) => f.id)
   );
 
+  // Build reverse lookup for [modules] aliases in archide.toml
+  const aliasByTarget: Record<string, string> = {};
+  for (const [alias, target] of Object.entries(config.modules || {})) {
+    aliasByTarget[target] = alias;
+  }
+
   // Derive custom module entries from other files in graphs/ only
   const customBlocks = files
     .filter((f) => {
+      if (f.isPreview) return false;
       if (f.id === activeFileId) return false;      // no self-reference
       if (f.id === entryFileId) return false;       // entry is never a sub-module
       if (circularAncestors.has(f.id)) return false; // would create circular dep
@@ -145,7 +153,17 @@ export function BlockLibrary() {
       const params  = (f.variables || [])
         .filter((v) => v.scope === 'init_param')
         .map((v) => ({ name: v.name, type: v.type, default: v.default, section: 'basic' }));
-      return { id: 'custom_module', custom_module_id: f.id, name: f.name, category: 'Custom Modules', color: '#eab308', is_functional: false, inputs, outputs, params };
+      const relParts: string[] = [];
+      let curPid = f.parentId ?? null;
+      while (curPid) {
+        const fol = folders.find((fl) => fl.id === curPid);
+        if (!fol) break;
+        relParts.unshift(fol.name);
+        curPid = fol.parentId ?? null;
+      }
+      relParts.push(f.name);
+      const alias = aliasByTarget[relParts.join('/')];
+      return { id: 'custom_module', custom_module_id: f.id, name: alias ? `${alias} (${f.name})` : f.name, category: 'Custom Modules', color: '#eab308', is_functional: false, inputs, outputs, params };
     });
 
   // Group filtered blocks by category

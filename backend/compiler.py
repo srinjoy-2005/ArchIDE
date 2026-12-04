@@ -1221,3 +1221,122 @@ def _generate_single_graph_code(
     code.append("")
     code.extend(forward_lines)
     return "\n".join(code)
+
+
+def _strip_graphs_prefix(path: str, graphs_dir: str = "graphs") -> str:
+    p = str(path or "").replace("\\", "/").strip().lstrip("/")
+    prefix = graphs_dir.replace("\\", "/").strip().strip("/") + "/"
+    if p.startswith(prefix):
+        p = p[len(prefix):]
+    if p.endswith(".arch"):
+        p = p[:-5]
+    return p
+
+
+def bundle_linked_files(
+    compiled_files: Dict[str, str],
+    graphs: Dict[str, Any],
+    links: List[Dict[str, Any]],
+    graphs_dir: str = "graphs",
+) -> Dict[str, str]:
+    """
+    Combines compiled graph modules belonging to each [[links]] entry into a single
+    Python file keyed by link['python']. Subgraphs and unlinked transitive custom_module
+    dependencies are bundled in topological order above the primary class.
+    """
+    if not links:
+        return {}
+
+    try:
+        topo_order = topological_sort_graphs(graphs)
+    except Exception:
+        topo_order = list(compiled_files.keys())
+
+    # Identify graphs that own their own separate .py link target
+    primary_link_gids = {
+        _strip_graphs_prefix(lnk.get("arch", ""), graphs_dir)
+        for lnk in links
+        if isinstance(lnk, dict) and lnk.get("arch") and lnk.get("python")
+    }
+
+    linked_files: Dict[str, str] = {}
+
+    for lnk in links:
+        if not isinstance(lnk, dict):
+            continue
+        py_rel = str(lnk.get("python") or "").replace("\\", "/").strip().lstrip("/")
+        arch_rel = str(lnk.get("arch") or "").replace("\\", "/").strip().lstrip("/")
+        if not py_rel or not arch_rel:
+            continue
+
+        primary_gid = _strip_graphs_prefix(arch_rel, graphs_dir)
+        if primary_gid not in compiled_files:
+            continue
+
+        bundle_gids = {primary_gid}
+        for sub in lnk.get("subgraphs") or []:
+            sub_gid = _strip_graphs_prefix(str(sub), graphs_dir)
+            if sub_gid in compiled_files:
+                bundle_gids.add(sub_gid)
+
+        # Also include transitive deps that are NOT independently linked elsewhere
+        if primary_gid in graphs:
+            for dep_gid in _get_transitive_deps(graphs, primary_gid):
+                if dep_gid in compiled_files and (dep_gid == primary_gid or dep_gid not in primary_link_gids):
+                    bundle_gids.add(dep_gid)
+
+        ordered_gids = [gid for gid in topo_order if gid in bundle_gids]
+        for gid in bundle_gids:
+            if gid not in ordered_gids:
+                ordered_gids.append(gid)
+
+        if len(ordered_gids) == 1:
+            linked_files[py_rel] = compiled_files[ordered_gids[0]]
+            continue
+
+        bundled_classes = set()
+        for gid in ordered_gids:
+            if gid in graphs:
+                gdata = graphs[gid]
+                is_main = (gid == primary_gid)
+                if is_main and (gid == "main" or len(graphs) == 1 or gdata.name.lower() in ("main", "model", "")):
+                    bundled_classes.add("Model")
+                else:
+                    bundled_classes.add(_to_pascal_case(gdata.name))
+
+        import_lines: List[str] = []
+        seen_imports = set()
+        body_sections: List[str] = []
+
+        for gid in ordered_gids:
+            code_str = compiled_files.get(gid, "")
+            non_import_lines: List[str] = []
+            in_header = True
+            for line in code_str.splitlines():
+                stripped = line.strip()
+                if in_header and (stripped.startswith("import ") or stripped.startswith("from ")):
+                    # Skip internal imports for classes already bundled in this same file
+                    if stripped.startswith("from ") and " import " in stripped:
+                        imported_cls = stripped.split(" import ", 1)[1].strip()
+                        if imported_cls in bundled_classes:
+                            continue
+                    if stripped not in seen_imports:
+                        seen_imports.add(stripped)
+                        import_lines.append(stripped)
+                    continue
+                if in_header and stripped == "":
+                    continue
+                in_header = False
+                non_import_lines.append(line)
+
+            body = "\n".join(non_import_lines).strip()
+            if body:
+                body_sections.append(body)
+
+        combined_parts = []
+        if import_lines:
+            combined_parts.append("\n".join(import_lines))
+        combined_parts.extend(body_sections)
+        linked_files[py_rel] = "\n\n\n".join(combined_parts) + "\n"
+
+    return linked_files

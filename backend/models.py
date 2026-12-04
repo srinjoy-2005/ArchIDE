@@ -65,6 +65,9 @@ class CompileRequest(BaseModel):
     fail_fast: bool = False
     write_to_disk: bool = False
     output_dir: Optional[str] = None
+    workspace_dir: Optional[str] = None
+    links: List[Dict[str, Any]] = []
+    modules: Dict[str, str] = {}
 
 class CheckRequest(BaseModel):
     main_graph_id: str
@@ -73,6 +76,8 @@ class CheckRequest(BaseModel):
     scope: str = "all"  # "all" | "active"
     active_graph_id: Optional[str] = None
     fail_fast: bool = False
+    workspace_dir: Optional[str] = None
+    modules: Dict[str, str] = {}
 
 class FolderData(BaseModel):
     id: str
@@ -121,6 +126,8 @@ class DecompileRequest(BaseModel):
     code: str
     file_name: Optional[str] = "main"
     validate_graph: bool = True
+    rel_path: Optional[str] = None
+    workspace_dir: Optional[str] = None
 
 
 class DecompileResponse(BaseModel):
@@ -132,4 +139,6 @@ class DecompileResponse(BaseModel):
     node_shapes: Optional[Dict[str, Any]] = None
     node_params: Optional[Dict[str, Any]] = None
     shape_errors: List[Dict[str, Any]] = []
+    primary_arch_path: Optional[str] = None
+    subgraph_arch_paths: List[str] = []
 

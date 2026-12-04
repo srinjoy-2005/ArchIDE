@@ -45,7 +45,7 @@ import { QuickInsertModal } from './QuickInsertModal';
 import { useEditorStore, useVFSStore } from '../lib/store';
 import { X, FileCode, Network, Code2, Hand, MousePointer2, GitFork } from 'lucide-react';
 import { getId, initialNodes, initialEdges, API_BASE } from '../lib/constants';
-import { resolveFilePath } from '../lib/utils';
+import { resolveFilePath, getVFSFilePath } from '../lib/utils';
 
 // Defined at module level to avoid re-creating objects on every render,
 // which would cause React Flow to unmount and remount all nodes.
@@ -85,10 +85,12 @@ function FileTabBar() {
     closeTab(id);
   };
 
-  // Helper to compute display path (e.g. "blocks/conv/res_block.json")
+  // Helper to compute display path (e.g. "graphs/src/backbone.arch" or "[Preview] backbone.py")
   const getDisplayPath = (file: typeof files[0]) => {
-    const parent = folders.find((f) => f.id === file.parentId);
-    return parent ? `${parent.name}/${file.name}` : file.name;
+    if (file.isPreview) {
+      return `[Preview] ${file.name.replace(/\.preview\.py$/, '.py')}`;
+    }
+    return getVFSFilePath(file, folders);
   };
 
   // Get the file objects for currently open tabs

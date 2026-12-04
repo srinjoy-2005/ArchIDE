@@ -1,65 +1,120 @@
 # ArchiDE
 
-A modern, web-native visual IDE for building machine learning model architectures by dragging, dropping, and connecting blocks — automatically generating clean, idiomatic PyTorch (`nn.Module`) code.
+A modern, web-native visual IDE for designing, inspecting, and compiling PyTorch (`nn.Module`) architectures—with bi-directional AST decompilation, static shape inference, and non-destructive workspace linking.
 
-## Release plan
+---
 
-See the [December delivery plan and team schedule](docs/release/README.md): features complete by December 20, deployment by December 31, GCP authentication and project storage, and a proposed GitHub-only reminder system. This is a planning document; reminder automation and cloud resources have not been implemented.
+## Key Capabilities
 
-## 🚀 Running the Project
+- **Visual Graph Canvas**: Uncontrolled React Flow canvas (`DnDCanvas.tsx`) with custom submodules, orthogonal/bezier tensor edges, dynamic `@var:` bindings (`init_param` and `local_const`), and dual-evaluation static shape inference (`/api/check`).
+- **Bi-Directional PyTorch AST Decompiler**: Edit or inspect `.py` models in `CentralCodeEditor.tsx` and hit **Sync to Graph** (`Ctrl+Enter`) to decompile multi-class `nn.Module` architectures into `.arch` graphs and Agentic IR (`.ir.json`).
+- **Custom Workspace Loader (`Load` / `Save`)**: Open any local ML repository or `ArchIDE/workspace` via the directory picker modal (`/api/fs/pick`, `/api/fs/list`). Heavy/hidden directories (`.git`, `.venv`, `node_modules`, `__pycache__`, `.next`, etc.) and files over 2 MB are skipped automatically.
+- **Non-Destructive `archide.toml` Link & Protection Model**:
+  - Decompiling a `.py` file mirrors its path under `graphs/` and creates a `[[links]]` entry in `archide.toml` with **`sync = false` (`🔒 Protected`)** by default.
+  - Compiling **unlinked** or **protected** graphs renders generated PyTorch code in an in-memory `[Preview]` tab without overwriting user scripts on disk.
+  - Clicking the `🔒` badge toggles **`sync = true` (`⚡ Live Synced`)** so **Compile** and **Save** bundle multi-class graphs directly back to the linked `.py` target.
 
-ArchiDE requires both the Next.js frontend and the FastAPI backend to run simultaneously.
+---
 
-### 1. Start the Python Backend
-```bash
-cd backend
-# Optionally activate a virtual environment
-pip install -r requirements.txt
-uvicorn main:app --reload
+## Quick Start
+
+ArchiDE runs a Next.js frontend (`http://localhost:3000`) alongside a FastAPI backend (`http://localhost:8001`).
+
+### Option 1: One-Command Launch
+- **Windows**: `run.bat`
+- **macOS / Linux**: `./run.sh`
+
+### Option 2: Manual Setup
+
+1. **Start the Python Backend** *(Python 3.11+ required for `tomllib`; PyTorch required for model execution/benchmark suites)*:
+   ```bash
+   cd backend
+   pip install -r requirements.txt
+   # Plus torch if running model roundtrip tests: pip install torch
+   python main.py
+   ```
+   *Runs on `http://localhost:8001`.*
+
+2. **Start the Next.js Frontend**:
+   ```bash
+   npm install
+   npm run dev
+   ```
+   *Runs on `http://localhost:3000`.*
+
+---
+
+## Workspace Configuration (`archide.toml`) & Link Model
+
+Each workspace root uses `archide.toml` to declare the entry graph, graph directory, explicit `.py` ↔ `.arch` links, and reusable module aliases:
+
+```toml
+[project]
+name = "workspace"
+entry_graph = "graphs/main.arch"
+
+[directories]
+graphs_dir = "graphs"
+
+[[links]]
+id = "link_main"
+python = "main.py"
+arch = "graphs/main.arch"
+subgraphs = []
+sync = false
+
+[modules]
+# optional alias = "graphs/shared/attention.arch"
 ```
-*Runs on `http://localhost:8000`*
 
-### 2. Start the Frontend
+| State | Behavior on **Compile** | Behavior on **Save** |
+| :--- | :--- | :--- |
+| **Unlinked `.py` / non-code repo files** | Untouched | Never overwritten or pruned |
+| **Unlinked `.arch`** | Opens in-memory `[Preview]` tab | Saved under `graphs_dir` |
+| **Linked (`sync = false`, `🔒 Protected`)** | Opens `[Preview]` tab; `.py` stays untouched | Saves `archide.toml` & `graphs_dir/*.arch` only |
+| **Linked (`sync = true`, `⚡ Live Synced`)** | Updates linked `.py` in VFS (and disk if saving) | Writes `archide.toml`, `graphs_dir/*.arch`, and synced `.py` |
+
+---
+
+## Testing & Verification
+
 ```bash
-npm install
-npm run dev
-```
-*Runs on `http://localhost:3000`*
+# Frontend TypeScript check
+npx tsc --noEmit
 
-## 🔄 Model Decompilation & Compilation Pipeline
+# Frontend production build
+npm run build
 
-ArchiDE supports seamless bidirectional conversion between pure PyTorch (`.py`), human/AI-readable Agentic IR (`.ir.json`), and visual canvas graphs (`.arch`).
-
-To decompile your PyTorch code in `workspace/python/` into visual `.arch` graphs:
-```bash
-npm run decompile:py && npm run compile:arch
+# Backend test suite
+python -m pytest backend/tests/
 ```
 
-- **`npm run decompile:py`**: Decompiles all PyTorch models in `workspace/python/` into clean Agentic IR (`workspace/ir/*.ir.json`).
-- **`npm run compile:arch`**: Compiles and validates IR into visual canvas graphs (`workspace/graphs/*.arch`) with full shape inference and syntax checks.
-- *Note*: Running these commands will **never** modify or overwrite your original Python source files.
+For headless IR/decompiler CLI workflows, see [Model Decompilation Documentation](docs/decompilation.md).
 
-For deep architectural details on the AST parser and IR schema, see **[Model Decompilation Documentation](docs/decompilation.md)**.
+---
 
-## 📖 Documentation & Agent Guidelines
+## Documentation & Agent Guidelines
 
-We maintain comprehensive documentation for human developers and AI coding agents.
+> **IMPORTANT**: Read [`AGENTS.md`](AGENTS.md) and the docs under [`docs/`](docs/) before making architectural changes.
 
-> ⚠️ **IMPORTANT**: Before writing any code or prompting an AI coding agent, read through the documentation in [`docs/`](docs/) thoroughly.
+- **[Documentation Index](docs/index.md)**: Central directory for architecture, contracts, ADRs, roadmaps, and daily changelogs.
+- **[Architecture Overview](docs/architecture.md)**: System map, uncontrolled React Flow state model, compiler pipeline, and safe workspace persistence.
+- **[API & Registry Contracts](docs/contracts.md)**: `archide.toml` schema and FastAPI endpoint contracts.
+- **[Decompilation & IR Guide](docs/decompilation.md)**: PyTorch AST decompiler, Agentic IR (`.ir.json`), and CLI scripts.
+- **[Release Delivery Plan](docs/release/README.md)**: MVP delivery milestones and acceptance criteria (Ref #29).
+- **[Agent Instructions](AGENTS.md)**: Guardrails, test gates, and GitHub Issue workflow.
 
-*   **[Documentation Index](docs/index.md)**: Your starting point for understanding the architecture, Block Registry, PyTorch Compiler, and project roadmap.
-*   **[Decompilation & IR Guide](docs/decompilation.md)**: Complete guide to the PyTorch AST decompiler, IR JSON schemas, and bidirectional pipelines.
-*   **[Agent Guardrails](.agents/project_context.md)**: AI agents MUST read this file for specific constraints (like React Flow uncontrolled mode logic) before making any modifications.
+---
 
-## 🛠 Tech Stack
+## Tech Stack
 
 | Layer | Technology |
 |---|---|
-| **Frontend Framework** | Next.js (App Router), TailwindCSS |
+| **Frontend Framework** | Next.js (App Router), Tailwind CSS |
 | **Visual Canvas** | React Flow (`@xyflow/react`) |
-| **State Management** | Zustand |
-| **Backend API** | Python (FastAPI), Pydantic |
-| **Code Generation** | Python AST Generator via Kahn's Topological Sort |
+| **State Management** | Zustand (`vfsStore`, `editorStore`) |
+| **Backend API** | Python 3.13, FastAPI, Pydantic, `tomllib` |
+| **Code Generation & Decompilation** | Kahn's Topological Sort, Dual-Eval Shape Inference, PyTorch AST Decompiler |
 | **Target Output** | PyTorch (`nn.Module`) |
 
 ## License

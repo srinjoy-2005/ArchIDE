@@ -12,12 +12,28 @@ export type ArchVariableType = 'int' | 'float' | 'bool' | 'string';
 export type ArchVariableScope = 'init_param' | 'local_const';
 
 export interface ArchVariable {
-  id: string;               
-  name: string;             
-  type: ArchVariableType;   
+  id: string;
+  name: string;
+  type: ArchVariableType;
   default: number | boolean | string | null;
   description?: string;
   scope: ArchVariableScope;
+}
+
+export interface ArchLink {
+  id: string;
+  python: string;
+  arch: string;
+  subgraphs: string[];
+  sync: boolean;
+}
+
+export interface ArchConfig {
+  projectName: string;
+  entryGraph: string;
+  graphsDir: string;
+  links: ArchLink[];
+  modules: Record<string, string>;
 }
 
 export interface GraphFile {
@@ -30,6 +46,8 @@ export interface GraphFile {
   fileType?: 'graph' | 'code';
   compiledCode?: string;
   isGenerated?: boolean;
+  isPreview?: boolean;
+  previewForGraphId?: string;
 }
 
 export interface ArchIDEProject {

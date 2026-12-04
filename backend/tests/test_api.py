@@ -93,31 +93,33 @@ async def test_compile_success():
 @pytest.mark.anyio
 async def test_save_and_load_state(tmp_path):
     target_dir = str(tmp_path / "saved_state")
-    sample_graphs = {
-        "main": {"name": "main", "nodes": [{"id": "n1"}], "edges": []},
-        "sub/block": {"name": "block", "nodes": [], "edges": []}
-    }
-    sample_python = {
+    sample_files = {
+        "archide.toml": (
+            '[project]\nname = "saved_state"\nentry_graph = "graphs/main.arch"\n\n'
+            '[directories]\ngraphs_dir = "graphs"\n\n'
+            '[[links]]\nid = "link_main"\npython = "main.py"\narch = "graphs/main.arch"\nsubgraphs = []\nsync = true\n'
+        ),
+        "graphs/main.arch": {"name": "main", "nodes": [{"id": "n1"}], "edges": []},
+        "graphs/sub/block.arch": {"name": "block", "nodes": [], "edges": []},
         "main.py": "import torch\nprint('hello')",
-        "sub/block.py": "import torch\nclass Block: pass"
+        "sub/block.py": "import torch\nclass Block: pass",
     }
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         # Save state
         save_res = await client.post("/api/state/save", json={
             "dir": target_dir,
-            "graphs": sample_graphs,
-            "python": sample_python
+            "files": sample_files
         })
         assert save_res.status_code == 200
         assert save_res.json()["ok"] is True
 
-        # Verify files on disk
+        # Verify archide.toml, graphs, and sync=true linked .py written; unlinked sub/block.py untouched
+        assert (tmp_path / "saved_state" / "archide.toml").exists()
         assert (tmp_path / "saved_state" / "graphs" / "main.arch").exists()
         assert (tmp_path / "saved_state" / "graphs" / "sub" / "block.arch").exists()
-        assert (tmp_path / "saved_state" / "python" / "main.py").exists()
-        assert (tmp_path / "saved_state" / "python" / "sub" / "block.py").exists()
-        assert (tmp_path / "saved_state" / "state.archstate").exists()
+        assert (tmp_path / "saved_state" / "main.py").exists()
+        assert not (tmp_path / "saved_state" / "sub" / "block.py").exists()
 
         # Load state
         load_res = await client.get(f"/api/state/load?dir={target_dir}")
@@ -127,53 +129,59 @@ async def test_save_and_load_state(tmp_path):
         assert "main" in loaded_data["graphs"]
         assert "sub/block" in loaded_data["graphs"]
         assert "main.py" in loaded_data["python"]
-        assert "sub/block.py" in loaded_data["python"]
         assert "print('hello')" in loaded_data["python"]["main.py"]
 
 @pytest.mark.anyio
 async def test_mirror_vfs_state_and_prune(tmp_path):
-    target_dir = str(tmp_path / "mirrored_workspace")
+    target_dir = tmp_path / "mirrored_workspace"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-existing unrelated repo files and protected (sync=false) script must NEVER be deleted or overwritten
+    (target_dir / "README.md").write_text("# Untouched Repo", encoding="utf-8")
+    (target_dir / "protected.py").write_text("# Original user code", encoding="utf-8")
+
     initial_vfs = {
-        "archide.toml": '[directories]\ngraphs_dir = "graphs"',
+        "archide.toml": (
+            '[project]\nname = "mirrored"\nentry_graph = "graphs/main.arch"\n\n'
+            '[directories]\ngraphs_dir = "graphs"\n\n'
+            '[[links]]\nid = "l1"\npython = "protected.py"\narch = "graphs/main.arch"\nsubgraphs = []\nsync = false\n'
+        ),
         "graphs/main.arch": {"name": "main", "nodes": [{"id": "n1"}], "edges": []},
         "graphs/sub.arch": {"name": "sub", "nodes": [{"id": "n2"}], "edges": []},
-        "python/main.py": "import torch\n# main",
-        "python/sub.py": "import torch\n# sub",
+        "protected.py": "# Modified in-memory should NOT overwrite disk when sync=false",
     }
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        # 1. Initial save: all 5 files created
+        # 1. Initial save
         res1 = await client.post("/api/state/save", json={
-            "dir": target_dir,
+            "dir": str(target_dir),
             "files": initial_vfs
         })
         assert res1.status_code == 200
-        assert (tmp_path / "mirrored_workspace" / "archide.toml").exists()
-        assert (tmp_path / "mirrored_workspace" / "graphs" / "main.arch").exists()
-        assert (tmp_path / "mirrored_workspace" / "graphs" / "sub.arch").exists()
-        assert (tmp_path / "mirrored_workspace" / "python" / "main.py").exists()
-        assert (tmp_path / "mirrored_workspace" / "python" / "sub.py").exists()
+        assert (target_dir / "archide.toml").exists()
+        assert (target_dir / "graphs" / "main.arch").exists()
+        assert (target_dir / "graphs" / "sub.arch").exists()
+        assert (target_dir / "README.md").read_text(encoding="utf-8") == "# Untouched Repo"
+        assert (target_dir / "protected.py").read_text(encoding="utf-8") == "# Original user code"
 
-        # 2. Second save: user deleted "sub.arch" and "sub.py" in browser
+        # 2. Second save: user deleted "graphs/sub.arch" in browser
         updated_vfs = {
-            "archide.toml": '[directories]\ngraphs_dir = "graphs"',
+            "archide.toml": initial_vfs["archide.toml"],
             "graphs/main.arch": {"name": "main", "nodes": [{"id": "n1"}], "edges": []},
-            "python/main.py": "import torch\n# main",
+            "protected.py": "# Original user code",
         }
         res2 = await client.post("/api/state/save", json={
-            "dir": target_dir,
+            "dir": str(target_dir),
             "files": updated_vfs
         })
         assert res2.status_code == 200
 
-        # Verify redundant files were PRUNED from disk
-        assert (tmp_path / "mirrored_workspace" / "archide.toml").exists()
-        assert (tmp_path / "mirrored_workspace" / "graphs" / "main.arch").exists()
-        assert not (tmp_path / "mirrored_workspace" / "graphs" / "sub.arch").exists()
-        assert (tmp_path / "mirrored_workspace" / "python" / "main.py").exists()
-        assert not (tmp_path / "mirrored_workspace" / "python" / "sub.py").exists()
+        # Deleted graph inside graphs/ IS pruned, while repo files & protected.py stay intact
+        assert (target_dir / "graphs" / "main.arch").exists()
+        assert not (target_dir / "graphs" / "sub.arch").exists()
+        assert (target_dir / "README.md").exists()
+        assert (target_dir / "protected.py").read_text(encoding="utf-8") == "# Original user code"
 
-        # 3. Load state: verify exact files are returned
+        # 3. Load state: verify README.md is skipped and only graphs + .py + archide.toml load
         load_res = await client.get(f"/api/state/load?dir={target_dir}")
         assert load_res.status_code == 200
         loaded = load_res.json()
@@ -181,8 +189,8 @@ async def test_mirror_vfs_state_and_prune(tmp_path):
         assert "archide.toml" in loaded["files"]
         assert "graphs/main.arch" in loaded["files"]
         assert "graphs/sub.arch" not in loaded["files"]
-        assert "python/main.py" in loaded["files"]
-        assert "python/sub.py" not in loaded["files"]
+        assert "protected.py" in loaded["files"]
+        assert "README.md" not in loaded["files"]
 
 
 @pytest.mark.anyio
@@ -266,7 +274,7 @@ async def test_linear_string_int_coercion():
 
 @pytest.mark.anyio
 async def test_compile_does_not_write_disk_by_default(tmp_path):
-    """Compile must not write to disk unless write_to_disk=True."""
+    """Compile must not write to disk unless write_to_disk=True and link has sync=True."""
     nodes = [
         {"id": "n1", "data": {"block_id": "input", "label": "Input", "paramValues": {"shape": "(2, 10)"}}},
         {"id": "n2", "data": {"block_id": "linear", "label": "Linear", "paramValues": {"in_features": 10, "out_features": 5}}},
@@ -277,17 +285,28 @@ async def test_compile_does_not_write_disk_by_default(tmp_path):
         {"id": "e2", "source": "n2", "sourceHandle": "out", "target": "n3", "targetHandle": "in"},
     ]
     out_dir = tmp_path / "session_out"
-    payload = {**wrap_payload(nodes, edges), "write_to_disk": False, "output_dir": str(out_dir)}
+    synced_link = [{"id": "l1", "python": "main.py", "arch": "graphs/main.arch", "subgraphs": [], "sync": True}]
+    payload = {
+        **wrap_payload(nodes, edges),
+        "write_to_disk": False,
+        "output_dir": str(out_dir),
+        "links": synced_link,
+    }
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         res = await client.post("/api/compile", json=payload)
         assert res.status_code == 200
-        assert not (out_dir / "python" / "main.py").exists()
+        assert not (out_dir / "main.py").exists()
 
         # Now explicitly enable write_to_disk=True
-        payload_write = {**wrap_payload(nodes, edges), "write_to_disk": True, "output_dir": str(out_dir)}
+        payload_write = {
+            **wrap_payload(nodes, edges),
+            "write_to_disk": True,
+            "output_dir": str(out_dir),
+            "links": synced_link,
+        }
         res2 = await client.post("/api/compile", json=payload_write)
         assert res2.status_code == 200
-        assert (out_dir / "python" / "main.py").exists()
+        assert (out_dir / "main.py").exists()
 
 
 @pytest.mark.anyio
